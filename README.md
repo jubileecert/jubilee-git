@@ -61,7 +61,7 @@ Every CLI command supports `--json` for scripting and CI pipelines.
 | **Anti-resurrection (`Sticky C*`)** | **Yes** — blocks same ID, new-ID duplicate normalized content, & tainted parents | No | No | No |
 | **Always-active zero-cue standing rules** | **Yes** — separate `P`-lane sorted canonically by `(priority, item_id)` | Only by pasting full file in every prompt | No — drops out when query lacks keyword/vector overlap | Prompt/block-managed (model-dependent) |
 | **Isolated Git-style branches** | **Yes** — `jit branch` / `jit checkout` with zero cross-bleed | Only via external Git commits | Collections/namespaces (manual) | Per-user/agent namespaces |
-| **Offline cryptographic deletion receipts** | **Yes** — RFC 8032 Ed25519 receipts + optional zero-plaintext external witness | No | No | No |
+| **Offline cryptographic deletion receipts** | **Yes** — RFC 8032 Ed25519 receipts + `O(log N)` SPLICE dual-tree Merkle proofs (`~1.1 KiB`) + optional zero-plaintext external witness | No | No | No |
 | **Built-in LLM auto-extraction / summarization** | No (explicit commits by agent/SDK/MCP) | No | No | **Yes** (Mem0/Zep/Letta excel at LLM-driven extraction & graph consolidation) |
 
 *Scope boundary:* `jubilee-git` provides exact mathematical unlearning (`DelSHA == 0`) over memory state stored in the `.jit` repository. It does not modify pretrained weights of external LLM providers, and technical deletion receipts are cryptographic software evidence — not legal advice.

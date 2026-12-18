@@ -1,11 +1,13 @@
-"""Cryptographic primitives, Ed25519 deletion receipts, and optional external witnessing.
+"""Cryptographic primitives, Ed25519 deletion receipts (v1 + v2 SPLICE dual-tree), and optional external witnessing.
 
-Built strictly on public Apache-2.0 `jubilee_ai._ed25519`, `jubilee_ai.audit_ledger`, and
-`jubilee_ai.hybrid_memory` plus Python stdlib. Zero `assert` statements (`python -O -B` safe).
+Built strictly on public Apache-2.0 `jubilee_ai._ed25519`, `jubilee_ai.audit_ledger`,
+`jubilee_ai.hybrid_memory`, and (when installed on `jubilee-ai >= 10.2.0`)
+`jubilee_ai.splice_radix` plus Python stdlib. Zero `assert` statements (`python -O -B` safe).
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -16,7 +18,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from jubilee_ai._ed25519 import (
     ED25519_PROVIDER,
@@ -32,10 +34,33 @@ from jubilee_ai.audit_ledger import (
 )
 from jubilee_ai.hybrid_memory import _normalize_bm25_text
 
+try:
+    from jubilee_ai import splice_radix as _splice_radix
+
+    _HAS_SPLICE_RADIX: bool = True
+except ImportError:  # pragma: no cover - graceful compatibility with jubilee-ai < 10.2.0
+    _splice_radix = None  # type: ignore[assignment]
+    _HAS_SPLICE_RADIX = False
+
 from .errors import JitIntegrityError, JitWitnessError
 
-DELETION_RECEIPT_SCHEMA: str = "jubilee.git.deletion_receipt.v1"
-DELETION_RECEIPT_DOMAIN_TAG: str = "JUBILEE-GIT-DELETION-RECEIPT-V1\x00"
+DELETION_RECEIPT_SCHEMA_V1: str = "jubilee.git.deletion_receipt.v1"
+DELETION_RECEIPT_DOMAIN_TAG_V1: str = "JUBILEE-GIT-DELETION-RECEIPT-V1\x00"
+DELETION_RECEIPT_SCHEMA_V2: str = "jubilee.git.deletion_receipt.v2"
+DELETION_RECEIPT_DOMAIN_TAG_V2: str = "JUBILEE-GIT-DELETION-RECEIPT-V2\x00"
+
+DELETION_RECEIPT_SCHEMA: str = (
+    DELETION_RECEIPT_SCHEMA_V2 if _HAS_SPLICE_RADIX else DELETION_RECEIPT_SCHEMA_V1
+)
+DELETION_RECEIPT_DOMAIN_TAG: str = (
+    DELETION_RECEIPT_DOMAIN_TAG_V2 if _HAS_SPLICE_RADIX else DELETION_RECEIPT_DOMAIN_TAG_V1
+)
+
+SPLICE_MERKLE_ALGORITHM: str = "SPLICE-D05xPORTICO-D06-v2"
+SPLICE_GIT_DOMAIN_TAG: bytes = b"JUBILEE-GIT-SPLICE-V2\x00"
+SPLICE_GIT_CFG_DOMAIN_TAG: bytes = b"JUBILEE-GIT-SPLICE-CFG-V2\x00"
+SPLICE_ITEM_DOMAIN_TAG: bytes = b"JUBILEE-GIT-SPLICE-ITEM-V2\x00"
+
 WAL_HASH_DOMAIN_TAG: bytes = b"JUBILEE-GIT-WAL-V1\x00"
 CONTENT_HASH_DOMAIN_TAG: bytes = b"JUBILEE-GIT-CONTENT-V1\x00"
 REPO_ID_DOMAIN_TAG: bytes = b"JUBILEE-GIT-REPO-ID-V1\x00"
@@ -44,7 +69,7 @@ GENESIS_WAL_HASH: str = "0" * 64
 
 _LOWER_HEX: frozenset[str] = frozenset("0123456789abcdef")
 
-_RECEIPT_SIGNED_KEYS: frozenset[str] = frozenset(
+_RECEIPT_V1_SIGNED_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
         "domain_tag",
@@ -73,13 +98,45 @@ _RECEIPT_SIGNED_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_RECEIPT_ALL_KEYS: frozenset[str] = _RECEIPT_SIGNED_KEYS | frozenset(
+_RECEIPT_V2_SIGNED_KEYS: frozenset[str] = _RECEIPT_V1_SIGNED_KEYS | frozenset(
+    {"splice_merkle_proof"}
+)
+
+_RECEIPT_V1_ALL_KEYS: frozenset[str] = _RECEIPT_V1_SIGNED_KEYS | frozenset(
     {"signature_hex", "external_witness"}
 )
+
+_RECEIPT_V2_ALL_KEYS: frozenset[str] = _RECEIPT_V2_SIGNED_KEYS | frozenset(
+    {"signature_hex", "external_witness"}
+)
+
+# Aliases retained for callers referencing v1 keysets
+_RECEIPT_SIGNED_KEYS: frozenset[str] = _RECEIPT_V1_SIGNED_KEYS
+_RECEIPT_ALL_KEYS: frozenset[str] = _RECEIPT_V1_ALL_KEYS
+
+_SPLICE_PROOF_BLOCK_KEYS: frozenset[str] = frozenset(
+    {
+        "algorithm",
+        "config_digest",
+        "pre_live_root",
+        "post_live_root",
+        "pre_dead_root",
+        "post_dead_root",
+        "proof_bytes",
+        "steps",
+    }
+)
+
+_SPLICE_STEP_KEYS: frozenset[str] = frozenset({"item_id", "wire_bytes", "envelope_b64"})
 
 _FORBIDDEN_WITNESS_PLAINTEXT_KEYS: frozenset[str] = frozenset(
     {"text", "content", "fact", "rule", "memory", "plaintext", "source_uri", "source"}
 )
+
+
+def splice_radix_available() -> bool:
+    """Return True iff `jubilee_ai.splice_radix` (`jubilee-ai >= 10.2.0`) is available."""
+    return bool(_HAS_SPLICE_RADIX and _splice_radix is not None)
 
 
 def utc_now_iso() -> str:
@@ -113,6 +170,260 @@ def derive_repo_id(public_key32: bytes) -> str:
     h = hashlib.sha256(REPO_ID_DOMAIN_TAG)
     h.update(bytes(public_key32))
     return f"jit_{h.hexdigest()[:24]}"
+
+
+def compute_splice_branch_config_digest(repo_id: str, branch: str) -> bytes:
+    """Derive deterministic 32-byte SPLICE tree config digest bound to `(repo_id, branch)`."""
+    if type(repo_id) is not str or not repo_id:
+        raise ValueError("repo_id must be a non-empty string.")
+    if type(branch) is not str or not branch:
+        raise ValueError("branch must be a non-empty string.")
+    h = hashlib.sha256(SPLICE_GIT_CFG_DOMAIN_TAG)
+    h.update(canonical_json_bytes({"repo_id": repo_id, "branch": branch}))
+    return h.digest()
+
+
+def compute_splice_item_commitment(
+    *,
+    kind: str,
+    item_id: str,
+    text: str,
+    source: str = "",
+    priority: Optional[int] = None,
+    embedding_f64_b64: Optional[str] = None,
+) -> bytes:
+    """Compute canonical 32-byte SPLICE leaf commitment for a live fact or standing rule.
+
+    Deliberately excludes stripped provenance `parents` (which are committed inside
+    `serve_digest`) so `--no-cascade` excisions never alter surviving leaf hashes and every
+    excision produces an exact singleton SPLICE two-root proof.
+    """
+    if kind == "fact":
+        body: Dict[str, Any] = {
+            "kind": "fact",
+            "item_id": str(item_id),
+            "text": str(text),
+            "source": str(source),
+            "embedding_f64_b64": embedding_f64_b64,
+        }
+    elif kind == "rule":
+        body = {
+            "kind": "rule",
+            "item_id": str(item_id),
+            "priority": int(priority if priority is not None else 1),
+            "text": str(text),
+            "source": str(source),
+        }
+    else:
+        raise ValueError(f"Unsupported SPLICE item kind: {kind!r}")
+    h = hashlib.sha256(SPLICE_ITEM_DOMAIN_TAG)
+    h.update(canonical_json_bytes(body))
+    return h.digest()
+
+
+def compute_splice_live_root(
+    repo_id: str,
+    branch: str,
+    live_commitments: Mapping[str, bytes],
+) -> str:
+    """Compute canonical hex SPLICE live root over `{item_id: commitment32}` for `(repo_id, branch)`."""
+    if not splice_radix_available():
+        raise JitIntegrityError("SPLICE live root requires jubilee-ai >= 10.2.0 (jubilee_ai.splice_radix).")
+    sr = _splice_radix
+    cfg_d = compute_splice_branch_config_digest(repo_id, branch)
+    cfg_live = sr.splice_tree_config(cfg_d, b"L")
+    tips = [sr.splice_tip(sr.splice_key(iid), val32, 0) for iid, val32 in live_commitments.items()]
+    return sr.splice_root(cfg_live, sr.splice_cold(tips)).hex()
+
+
+def build_splice_merkle_proof_block(
+    seed32: bytes,
+    pub32: bytes,
+    *,
+    repo_id: str,
+    branch: str,
+    wal_seq: int,
+    pre_live_commitments: Mapping[str, bytes],
+    pre_dead_ids: Iterable[str],
+    excised_ids: Sequence[str],
+) -> Dict[str, Any]:
+    """Build compact `SPLICE × PORTICO` dual-tree Merkle proofs for every ID in `excised_ids`."""
+    if not splice_radix_available():
+        raise JitIntegrityError("SPLICE proof generation requires jubilee-ai >= 10.2.0 (jubilee_ai.splice_radix).")
+    sr = _splice_radix
+    if type(wal_seq) is not int or wal_seq < 1:
+        raise ValueError("wal_seq must be a positive integer.")
+    ordered_excised = sorted(set(str(x) for x in excised_ids))
+    if not ordered_excised:
+        raise ValueError("excised_ids must be non-empty for SPLICE deletion proof.")
+
+    cfg_d = compute_splice_branch_config_digest(repo_id, branch)
+    cfg_live = sr.splice_tree_config(cfg_d, b"L")
+    cfg_dead = sr.splice_tree_config(cfg_d, b"D")
+
+    live_tips = [sr.splice_tip(sr.splice_key(iid), val32, 0) for iid, val32 in pre_live_commitments.items()]
+    dead_tips = [
+        sr.splice_tip(sr.splice_key(did), sr.SPLICE_BLOCKED_VALUE, 0)
+        for did in sorted(set(str(x) for x in pre_dead_ids))
+    ]
+    live_tree = sr.splice_cold(live_tips)
+    dead_tree = sr.splice_cold(dead_tips)
+
+    pre_live_root = sr.splice_root(cfg_live, live_tree)
+    pre_dead_root = sr.splice_root(cfg_dead, dead_tree)
+
+    steps: List[Dict[str, Any]] = []
+    total_wire_bytes = 0
+    for idx, eid in enumerate(ordered_excised):
+        step_seq = (wal_seq << 20) + idx
+        env, live_tree, dead_tree = sr.build_dual_tree_deletion_proof(
+            config_digest=cfg_d,
+            seq=step_seq,
+            old_live_tree=live_tree,
+            old_dead_tree=dead_tree,
+            key_int=sr.splice_key(eid),
+            seed32=bytes(seed32),
+            public_key=bytes(pub32),
+            domain_tag=SPLICE_GIT_DOMAIN_TAG,
+            blocked_value=sr.SPLICE_BLOCKED_VALUE,
+        )
+        wire = env.to_bytes()
+        total_wire_bytes += len(wire)
+        steps.append(
+            {
+                "item_id": eid,
+                "wire_bytes": len(wire),
+                "envelope_b64": base64.b64encode(wire).decode("ascii"),
+            }
+        )
+
+    post_live_root = sr.splice_root(cfg_live, live_tree)
+    post_dead_root = sr.splice_root(cfg_dead, dead_tree)
+
+    return {
+        "algorithm": SPLICE_MERKLE_ALGORITHM,
+        "config_digest": cfg_d.hex(),
+        "pre_live_root": pre_live_root.hex(),
+        "post_live_root": post_live_root.hex(),
+        "pre_dead_root": pre_dead_root.hex(),
+        "post_dead_root": post_dead_root.hex(),
+        "proof_bytes": total_wire_bytes,
+        "steps": steps,
+    }
+
+
+def verify_splice_merkle_proof_block(
+    smp: Any,
+    *,
+    repo_id: str,
+    branch: str,
+    wal_seq: int,
+    excised_ids: Sequence[str],
+    pub32: bytes,
+) -> Tuple[bool, List[str]]:
+    """Fail-closed offline verification of every SPLICE dual-tree proof step in a v2 receipt."""
+    if not splice_radix_available():
+        return False, [
+            "Receipt contains SPLICE v2 Merkle proof which requires jubilee-ai >= 10.2.0 (jubilee_ai.splice_radix)."
+        ]
+    sr = _splice_radix
+    errors: List[str] = []
+    if not isinstance(smp, Mapping):
+        return False, ["Field 'splice_merkle_proof' must be a JSON object."]
+
+    keys = set(smp.keys())
+    if keys != _SPLICE_PROOF_BLOCK_KEYS:
+        missing = sorted(_SPLICE_PROOF_BLOCK_KEYS - keys)
+        extra = sorted(keys - _SPLICE_PROOF_BLOCK_KEYS)
+        if missing:
+            errors.append(f"Missing splice_merkle_proof fields: {missing}")
+        if extra:
+            errors.append(f"Unexpected extra splice_merkle_proof fields: {extra}")
+        return False, errors
+
+    if smp.get("algorithm") != SPLICE_MERKLE_ALGORITHM:
+        errors.append(f"Unsupported SPLICE algorithm: {smp.get('algorithm')!r}")
+
+    for hex_f in ("config_digest", "pre_live_root", "post_live_root", "pre_dead_root", "post_dead_root"):
+        if not is_lower_hex(smp.get(hex_f), 64):
+            errors.append(f"splice_merkle_proof.{hex_f} must be a 64-char lowercase hex string.")
+
+    proof_bytes = smp.get("proof_bytes")
+    if type(proof_bytes) is not int or proof_bytes <= 0:
+        errors.append("splice_merkle_proof.proof_bytes must be a positive integer.")
+
+    steps = smp.get("steps")
+    if not isinstance(steps, list) or not steps:
+        errors.append("splice_merkle_proof.steps must be a non-empty list.")
+
+    if errors:
+        return False, errors
+
+    expected_cfg = compute_splice_branch_config_digest(repo_id, branch)
+    if not hmac.compare_digest(bytes.fromhex(str(smp["config_digest"])), expected_cfg):
+        return False, ["splice_merkle_proof.config_digest does not match (repo_id, branch)."]
+
+    expected_excised = sorted(str(x) for x in excised_ids)
+    if len(steps) != len(expected_excised):
+        return False, [
+            f"splice_merkle_proof.steps length ({len(steps)}) does not match excised_ids ({len(expected_excised)})."
+        ]
+
+    cur_live = bytes.fromhex(str(smp["pre_live_root"]))
+    cur_dead = bytes.fromhex(str(smp["pre_dead_root"]))
+    total_wire = 0
+
+    for idx, (step, expected_eid) in enumerate(zip(steps, expected_excised)):
+        if not isinstance(step, Mapping) or set(step.keys()) != _SPLICE_STEP_KEYS:
+            return False, [f"Malformed splice_merkle_proof.steps[{idx}] schema."]
+        eid = step.get("item_id")
+        if eid != expected_eid:
+            return False, [f"splice_merkle_proof.steps[{idx}].item_id={eid!r} != expected {expected_eid!r}."]
+        wb = step.get("wire_bytes")
+        b64 = step.get("envelope_b64")
+        if type(wb) is not int or wb <= 0 or type(b64) is not str or not b64:
+            return False, [f"Invalid wire_bytes or envelope_b64 in splice_merkle_proof.steps[{idx}]."]
+        try:
+            wire = base64.b64decode(b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            return False, [f"Corrupted base64 in splice_merkle_proof.steps[{idx}]: {exc}"]
+        if len(wire) != wb:
+            return False, [
+                f"wire_bytes mismatch in splice_merkle_proof.steps[{idx}]: declared {wb} != actual {len(wire)}."
+            ]
+        try:
+            env = sr.SpliceDualTreeProof.from_bytes(wire)
+        except Exception as exc:
+            return False, [f"Invalid SPLICE dual-tree envelope in steps[{idx}]: {exc}"]
+
+        step_seq = (wal_seq << 20) + idx
+        ok_step = sr.verify_dual_tree_deletion_proof(
+            env,
+            public_key=pub32,
+            expected_domain_tag=SPLICE_GIT_DOMAIN_TAG,
+            expected_config_digest=expected_cfg,
+            expected_seq=step_seq,
+            expected_old_live_root=cur_live,
+            expected_old_dead_root=cur_dead,
+            expected_key_int=sr.splice_key(expected_eid),
+            blocked_value=sr.SPLICE_BLOCKED_VALUE,
+        )
+        if not ok_step:
+            return False, [
+                f"SPLICE dual-tree Merkle proof verification FAILED for excised item {expected_eid!r} (step {idx})."
+            ]
+        cur_live = env.new_live_root
+        cur_dead = env.new_dead_root
+        total_wire += len(wire)
+
+    if not hmac.compare_digest(cur_live, bytes.fromhex(str(smp["post_live_root"]))):
+        return False, ["SPLICE live root chain terminal mismatch against post_live_root."]
+    if not hmac.compare_digest(cur_dead, bytes.fromhex(str(smp["post_dead_root"]))):
+        return False, ["SPLICE dead root chain terminal mismatch against post_dead_root."]
+    if total_wire != proof_bytes:
+        return False, [f"splice_merkle_proof.proof_bytes ({proof_bytes}) != summed step bytes ({total_wire})."]
+
+    return True, []
 
 
 def generate_ed25519_keypair() -> Tuple[bytes, bytes]:
@@ -214,8 +525,8 @@ def compute_wal_event_hash(event_without_hash: Mapping[str, Any]) -> str:
     return h.hexdigest()
 
 
-def _receipt_signing_bytes(signed_body: Mapping[str, Any]) -> bytes:
-    return DELETION_RECEIPT_DOMAIN_TAG.encode("utf-8") + canonical_json_bytes(dict(signed_body))
+def _receipt_signing_bytes(signed_body: Mapping[str, Any], domain_tag: str) -> bytes:
+    return domain_tag.encode("utf-8") + canonical_json_bytes(dict(signed_body))
 
 
 def sign_deletion_receipt(
@@ -243,11 +554,16 @@ def sign_deletion_receipt(
     sticky_cstar_locked: bool,
     wal_seq: int,
     wal_tip_hash: str,
+    splice_merkle_proof: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Construct and Ed25519-sign a canonical Deletion Receipt."""
+    """Construct and Ed25519-sign a canonical Deletion Receipt (v2 with SPLICE proof or v1 fallback)."""
+    is_v2 = splice_merkle_proof is not None
+    schema_ver = DELETION_RECEIPT_SCHEMA_V2 if is_v2 else DELETION_RECEIPT_SCHEMA_V1
+    dom_tag = DELETION_RECEIPT_DOMAIN_TAG_V2 if is_v2 else DELETION_RECEIPT_DOMAIN_TAG_V1
+
     signed_body: Dict[str, Any] = {
-        "schema_version": DELETION_RECEIPT_SCHEMA,
-        "domain_tag": DELETION_RECEIPT_DOMAIN_TAG,
+        "schema_version": schema_ver,
+        "domain_tag": dom_tag,
         "receipt_id": str(receipt_id),
         "repo_id": str(repo_id),
         "branch": str(branch),
@@ -271,7 +587,10 @@ def sign_deletion_receipt(
         "wal_tip_hash": str(wal_tip_hash),
         "issuer_public_key": bytes(pub32).hex(),
     }
-    msg = _receipt_signing_bytes(signed_body)
+    if is_v2:
+        signed_body["splice_merkle_proof"] = dict(splice_merkle_proof)  # type: ignore[arg-type]
+
+    msg = _receipt_signing_bytes(signed_body, dom_tag)
     sig64 = ed25519_sign(seed32, msg)
     receipt = dict(signed_body)
     receipt["signature_hex"] = sig64.hex()
@@ -284,24 +603,36 @@ def verify_deletion_receipt(
     *,
     expected_public_key: Optional[str] = None,
 ) -> Tuple[bool, List[str]]:
-    """Fail-closed offline RFC 8032 Ed25519 verification of a Deletion Receipt."""
+    """Fail-closed offline RFC 8032 Ed25519 + SPLICE dual-tree verification of v1 and v2 receipts."""
     errors: List[str] = []
     if not isinstance(receipt, Mapping):
         return False, ["Receipt must be a JSON object."]
 
+    schema_ver = receipt.get("schema_version")
+    if schema_ver == DELETION_RECEIPT_SCHEMA_V1:
+        expected_all_keys = _RECEIPT_V1_ALL_KEYS
+        expected_signed_keys = _RECEIPT_V1_SIGNED_KEYS
+        expected_dom_tag = DELETION_RECEIPT_DOMAIN_TAG_V1
+        is_v2 = False
+    elif schema_ver == DELETION_RECEIPT_SCHEMA_V2:
+        expected_all_keys = _RECEIPT_V2_ALL_KEYS
+        expected_signed_keys = _RECEIPT_V2_SIGNED_KEYS
+        expected_dom_tag = DELETION_RECEIPT_DOMAIN_TAG_V2
+        is_v2 = True
+    else:
+        return False, [f"Unsupported schema_version: {schema_ver!r}"]
+
     keys = set(receipt.keys())
-    if keys != _RECEIPT_ALL_KEYS:
-        missing = sorted(_RECEIPT_ALL_KEYS - keys)
-        extra = sorted(keys - _RECEIPT_ALL_KEYS)
+    if keys != expected_all_keys:
+        missing = sorted(expected_all_keys - keys)
+        extra = sorted(keys - expected_all_keys)
         if missing:
             errors.append(f"Missing required receipt fields: {missing}")
         if extra:
             errors.append(f"Unexpected extra receipt fields: {extra}")
         return False, errors
 
-    if receipt.get("schema_version") != DELETION_RECEIPT_SCHEMA:
-        errors.append(f"Unsupported schema_version: {receipt.get('schema_version')!r}")
-    if receipt.get("domain_tag") != DELETION_RECEIPT_DOMAIN_TAG:
+    if receipt.get("domain_tag") != expected_dom_tag:
         errors.append(f"Invalid domain_tag: {receipt.get('domain_tag')!r}")
 
     for str_field in ("receipt_id", "repo_id", "branch", "root_item_id", "reason", "issued_at_utc"):
@@ -377,10 +708,22 @@ def verify_deletion_receipt(
         ):
             return False, ["issuer_public_key does not match expected repository public key."]
 
-    signed_body = {k: receipt[k] for k in _RECEIPT_SIGNED_KEYS}
-    msg = _receipt_signing_bytes(signed_body)
+    signed_body = {k: receipt[k] for k in expected_signed_keys}
+    msg = _receipt_signing_bytes(signed_body, expected_dom_tag)
     if not ed25519_verify(pub32, msg, sig64):
         return False, ["Ed25519 signature verification failed (receipt tampered or invalid signature)."]
+
+    if is_v2:
+        ok_smp, smp_errs = verify_splice_merkle_proof_block(
+            receipt["splice_merkle_proof"],
+            repo_id=str(receipt["repo_id"]),
+            branch=str(receipt["branch"]),
+            wal_seq=int(receipt["wal_seq"]),
+            excised_ids=receipt["excised_ids"],
+            pub32=pub32,
+        )
+        if not ok_smp:
+            return False, smp_errs
 
     return True, []
 
@@ -390,7 +733,7 @@ def verify_deletion_receipt_file(
     *,
     expected_public_key: Optional[str] = None,
 ) -> Tuple[bool, List[str], Optional[Dict[str, Any]]]:
-    """Read a JSON deletion receipt file strictly and verify its Ed25519 signature offline."""
+    """Read a JSON deletion receipt file strictly and verify its Ed25519 + SPLICE proofs offline."""
     p = Path(receipt_path)
     if not p.is_file():
         return False, [f"Receipt file does not exist: {p}"], None
@@ -411,7 +754,12 @@ def build_anchor_v4_commitment(receipt: Mapping[str, Any]) -> Dict[str, Any]:
     Transmits ONLY cryptographic root commitments and metadata counts — NEVER memory text,
     item IDs, or source URIs.
     """
-    signed_body = {k: receipt[k] for k in _RECEIPT_SIGNED_KEYS if k in receipt}
+    signed_keys = (
+        _RECEIPT_V2_SIGNED_KEYS
+        if receipt.get("schema_version") == DELETION_RECEIPT_SCHEMA_V2
+        else _RECEIPT_V1_SIGNED_KEYS
+    )
+    signed_body = {k: receipt[k] for k in signed_keys if k in receipt}
     receipt_sha256 = sha256_bytes(canonical_json_bytes(signed_body))
     excised_ids = receipt.get("excised_ids", [])
     payload: Dict[str, Any] = {
@@ -473,7 +821,7 @@ def request_external_witness(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "jubilee-git/0.1.0",
+            "User-Agent": "jubilee-git/0.2.0",
         },
         method="POST",
     )
@@ -509,13 +857,25 @@ __all__ = [
     "ANCHOR_V4_SCHEMA",
     "CONTENT_HASH_DOMAIN_TAG",
     "DELETION_RECEIPT_DOMAIN_TAG",
+    "DELETION_RECEIPT_DOMAIN_TAG_V1",
+    "DELETION_RECEIPT_DOMAIN_TAG_V2",
     "DELETION_RECEIPT_SCHEMA",
+    "DELETION_RECEIPT_SCHEMA_V1",
+    "DELETION_RECEIPT_SCHEMA_V2",
     "ED25519_PROVIDER",
     "GENESIS_WAL_HASH",
+    "SPLICE_GIT_CFG_DOMAIN_TAG",
+    "SPLICE_GIT_DOMAIN_TAG",
+    "SPLICE_ITEM_DOMAIN_TAG",
+    "SPLICE_MERKLE_ALGORITHM",
     "WAL_HASH_DOMAIN_TAG",
     "build_anchor_v4_commitment",
+    "build_splice_merkle_proof_block",
     "canonicalize_content",
     "compute_content_sha256",
+    "compute_splice_branch_config_digest",
+    "compute_splice_item_commitment",
+    "compute_splice_live_root",
     "compute_wal_event_hash",
     "derive_repo_id",
     "generate_ed25519_keypair",
@@ -525,7 +885,9 @@ __all__ = [
     "request_external_witness",
     "save_ed25519_keypair",
     "sign_deletion_receipt",
+    "splice_radix_available",
     "utc_now_iso",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",
+    "verify_splice_merkle_proof_block",
 ]

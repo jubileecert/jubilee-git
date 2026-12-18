@@ -16,7 +16,7 @@ from .errors import JitError
 from .repo import JitRepo
 
 SERVER_NAME: str = "jubilee-git"
-SERVER_VERSION: str = "0.1.0"
+SERVER_VERSION: str = "0.2.0"
 DEFAULT_PROTOCOL_VERSION: str = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: frozenset[str] = frozenset(
     {"2024-11-05", "2025-03-26", "2025-06-18"}

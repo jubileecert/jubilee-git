@@ -5,8 +5,17 @@ from __future__ import annotations
 from .crypto import (
     ANCHOR_V4_SCHEMA,
     DELETION_RECEIPT_DOMAIN_TAG,
+    DELETION_RECEIPT_DOMAIN_TAG_V1,
+    DELETION_RECEIPT_DOMAIN_TAG_V2,
     DELETION_RECEIPT_SCHEMA,
+    DELETION_RECEIPT_SCHEMA_V1,
+    DELETION_RECEIPT_SCHEMA_V2,
+    SPLICE_GIT_DOMAIN_TAG,
+    SPLICE_MERKLE_ALGORITHM,
     compute_content_sha256,
+    compute_splice_branch_config_digest,
+    compute_splice_item_commitment,
+    splice_radix_available,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
 )
@@ -41,7 +50,7 @@ from .repo import (
     verify_receipt_offline,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ANCHOR_V4_SCHEMA",
@@ -49,7 +58,11 @@ __all__ = [
     "CommitResult",
     "DEFAULT_EMBEDDING_DIM",
     "DELETION_RECEIPT_DOMAIN_TAG",
+    "DELETION_RECEIPT_DOMAIN_TAG_V1",
+    "DELETION_RECEIPT_DOMAIN_TAG_V2",
     "DELETION_RECEIPT_SCHEMA",
+    "DELETION_RECEIPT_SCHEMA_V1",
+    "DELETION_RECEIPT_SCHEMA_V2",
     "FactRecord",
     "ForgetResult",
     "JitBranchError",
@@ -65,14 +78,19 @@ __all__ = [
     "QueryHit",
     "QueryResult",
     "RuleRecord",
+    "SPLICE_GIT_DOMAIN_TAG",
+    "SPLICE_MERKLE_ALGORITHM",
     "VerifyResult",
     "__version__",
     "char_ngram_embedding",
     "compute_content_sha256",
+    "compute_splice_branch_config_digest",
+    "compute_splice_item_commitment",
     "load_sentence_transformer_embedder",
     "resolve_jit_dir",
     "run_demo",
     "run_mcp_stdio_server",
+    "splice_radix_available",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",
     "verify_receipt_offline",

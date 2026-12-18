@@ -289,6 +289,9 @@ def _cmd_forget(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
         print(f"  sticky_cstar       : {'LOCKED' if res.sticky_cstar_locked else 'UNLOCKED'}")
         print(f"  receipt_id         : {res.receipt_id}")
         print(f"  receipt_file       : {res.receipt_file}")
+        if isinstance(res.receipt.get("splice_merkle_proof"), dict):
+            pbytes = res.receipt["splice_merkle_proof"].get("proof_bytes")
+            print(f"  splice_merkle_proof: VERIFIED ({pbytes} bytes)")
         if res.exported_receipt_path:
             print(f"  exported_receipt   : {res.exported_receipt_path}")
         if res.receipt.get("external_witness") is not None:
@@ -377,6 +380,11 @@ def _cmd_verify(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
             else:
                 state = "PASS" if offline["ok"] else "FAIL"
                 print(f"[OFFLINE RECEIPT VERIFY] {state}: {offline['receipt_path']}")
+                if offline.get("splice_merkle_verified") or offline.get("proof_bytes") is not None:
+                    smv = "true" if offline.get("splice_merkle_verified") else "false"
+                    print(f"  splice_merkle_verified: {smv}")
+                    if offline.get("proof_bytes") is not None:
+                        print(f"  proof_bytes           : {offline['proof_bytes']}")
                 for err in offline["errors"]:
                     print(f"  ERROR: {err}")
             return 0 if offline["ok"] else 1
@@ -401,6 +409,12 @@ def _cmd_verify(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
             f"  4. Ed25519 receipts   : {'OK' if res.receipts_ok else 'FAIL'} "
             f"({res.receipts_checked} checked)"
         )
+        if res.splice_merkle_verified or res.proof_bytes is not None:
+            smv = "true" if res.splice_merkle_verified else "false"
+            print(
+                f"  5. SPLICE Merkle proof: {'OK' if res.splice_merkle_verified else 'FAIL'} "
+                f"(splice_merkle_verified: {smv}, proof_bytes: {res.proof_bytes})"
+            )
         print(f"  Serve SHA             : {res.serve_digest}")
         if res.errors:
             print("Errors:")

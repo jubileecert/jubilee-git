@@ -168,8 +168,12 @@ def _retrieve_dual_rrf_compat(
                 return out
 
 from .crypto import (
+    DELETION_RECEIPT_SCHEMA_V2,
     ED25519_PROVIDER,
+    build_splice_merkle_proof_block,
     compute_content_sha256,
+    compute_splice_item_commitment,
+    compute_splice_live_root,
     derive_repo_id,
     generate_ed25519_keypair,
     load_ed25519_keypair,
@@ -177,6 +181,7 @@ from .crypto import (
     request_external_witness,
     save_ed25519_keypair,
     sign_deletion_receipt,
+    splice_radix_available,
     utc_now_iso,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
@@ -431,9 +436,11 @@ class VerifyResult:
     receipts_ok: bool
     receipts_checked: int
     errors: Tuple[str, ...]
+    splice_merkle_verified: bool = False
+    proof_bytes: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "ok": self.ok,
             "repo_id": self.repo_id,
             "branch": self.branch,
@@ -448,8 +455,12 @@ class VerifyResult:
             "zero_tombstone_leak_ok": self.zero_tombstone_leak_ok,
             "receipts_ok": self.receipts_ok,
             "receipts_checked": self.receipts_checked,
+            "splice_merkle_verified": self.splice_merkle_verified,
             "errors": list(self.errors),
         }
+        if self.proof_bytes is not None:
+            out["proof_bytes"] = int(self.proof_bytes)
+        return out
 
 
 class _BranchRuntime:
@@ -543,6 +554,31 @@ def _compute_branch_serve_digest(
     }
     serve_digest = sha256_bytes(SERVE_DIGEST_DOMAIN + canonical_json_bytes(projection))
     return serve_digest, mem_digest
+
+
+def _collect_branch_splice_commitments(
+    facts_meta: Mapping[str, Mapping[str, Any]],
+    rules: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, bytes]:
+    """Build canonical per-item 32-byte SPLICE leaf commitments for all live facts and rules."""
+    out: Dict[str, bytes] = {}
+    for sid, meta in facts_meta.items():
+        out[sid] = compute_splice_item_commitment(
+            kind="fact",
+            item_id=sid,
+            text=str(meta["text"]),
+            source=str(meta.get("source", "")),
+            embedding_f64_b64=meta.get("embedding_f64_b64"),
+        )
+    for rid, meta in rules.items():
+        out[rid] = compute_splice_item_commitment(
+            kind="rule",
+            item_id=rid,
+            text=str(meta["text"]),
+            priority=int(meta.get("priority", 1)),
+            source=str(meta.get("source", "")),
+        )
+    return out
 
 
 def _build_cold_memory_from_facts(
@@ -1140,6 +1176,13 @@ class JitRepo:
 
         pre_serve_digest, pre_memory_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
 
+        # Snapshot pre-excision SPLICE live commitments & dead tombstones before mutation (when >= 10.2.0)
+        use_splice = splice_radix_available()
+        pre_splice_live: Dict[str, bytes] = (
+            _collect_branch_splice_commitments(rt.facts_meta, rt.rules) if use_splice else {}
+        )
+        pre_splice_dead: Set[str] = set(tombstones.branch_item_ids(br)) if use_splice else set()
+
         # Collect content hashes & roles BEFORE excising
         excised_details: List[Tuple[str, str, str]] = []  # (item_id, content_sha256, role_key)
         for eid in excised_ids:
@@ -1224,6 +1267,25 @@ class JitRepo:
         )
 
         seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
+        splice_block: Optional[Dict[str, Any]] = None
+        if use_splice:
+            splice_block = build_splice_merkle_proof_block(
+                seed32,
+                pub32,
+                repo_id=self.repo_id,
+                branch=br,
+                wal_seq=int(wal_forget["seq"]),
+                pre_live_commitments=pre_splice_live,
+                pre_dead_ids=pre_splice_dead,
+                excised_ids=excised_ids,
+            )
+            post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
+            cold_splice_live_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
+            if cold_splice_live_root != splice_block["post_live_root"]:
+                raise JitIntegrityError(
+                    f"SPLICE Hot == Cold live root mismatch after forgetting {sid!r} on branch {br!r}."
+                )
+
         receipt = sign_deletion_receipt(
             seed32,
             pub32,
@@ -1248,6 +1310,7 @@ class JitRepo:
             sticky_cstar_locked=True,
             wal_seq=int(wal_forget["seq"]),
             wal_tip_hash=str(wal_forget["event_hash"]),
+            splice_merkle_proof=splice_block,
         )
 
         ok_self, errs_self = verify_deletion_receipt(receipt, expected_public_key=self.issuer_public_key_hex)
@@ -1614,12 +1677,27 @@ class JitRepo:
                         zero_leak_ok = False
                         errors.append(f"Tombstoned parent reference {p_id!r} leaked in rule {rid!r} on branch {br!r}.")
 
-            # 4) Offline Ed25519 receipt verification
+            # 4) Offline Ed25519 + SPLICE dual-tree receipt verification
             receipts_ok = True
             receipts_checked = 0
+            splice_v2_seen = 0
+            splice_v2_all_ok = True
+            splice_total_bytes = 0
+
+            def _record_splice(r_ok_flag: bool, r_data_obj: Optional[Dict[str, Any]]) -> None:
+                nonlocal splice_v2_seen, splice_v2_all_ok, splice_total_bytes
+                if isinstance(r_data_obj, dict) and r_data_obj.get("schema_version") == DELETION_RECEIPT_SCHEMA_V2:
+                    splice_v2_seen += 1
+                    if not r_ok_flag:
+                        splice_v2_all_ok = False
+                    smp = r_data_obj.get("splice_merkle_proof")
+                    if isinstance(smp, dict) and type(smp.get("proof_bytes")) is int:
+                        splice_total_bytes += int(smp["proof_bytes"])
+
             if receipt_path is not None:
-                r_ok, r_errs, _ = verify_deletion_receipt_file(Path(receipt_path))
+                r_ok, r_errs, r_data = verify_deletion_receipt_file(Path(receipt_path))
                 receipts_checked = 1
+                _record_splice(r_ok, r_data)
                 if not r_ok:
                     receipts_ok = False
                     errors.extend(f"[receipt {receipt_path}] {e}" for e in r_errs)
@@ -1629,10 +1707,11 @@ class JitRepo:
                     key=lambda p: p.name,
                 )
                 for rfile in archived:
-                    r_ok, r_errs, _ = verify_deletion_receipt_file(
+                    r_ok, r_errs, r_data = verify_deletion_receipt_file(
                         rfile, expected_public_key=self.issuer_public_key_hex
                     )
                     receipts_checked += 1
+                    _record_splice(r_ok, r_data)
                     if not r_ok:
                         receipts_ok = False
                         errors.extend(f"[receipt {rfile.name}] {e}" for e in r_errs)
@@ -1654,6 +1733,8 @@ class JitRepo:
                 receipts_ok=receipts_ok,
                 receipts_checked=receipts_checked,
                 errors=tuple(errors),
+                splice_merkle_verified=bool(splice_v2_seen > 0 and splice_v2_all_ok),
+                proof_bytes=splice_total_bytes if splice_v2_seen > 0 else None,
             )
 
 
@@ -1662,19 +1743,34 @@ def verify_receipt_offline(
     *,
     expected_public_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Standalone offline Ed25519 deletion receipt verifier (requires ZERO repo state)."""
+    """Standalone offline Ed25519 + SPLICE deletion receipt verifier (requires ZERO repo state)."""
     ok, errs, data = verify_deletion_receipt_file(
         Path(receipt_path), expected_public_key=expected_public_key
     )
-    return {
+    has_splice = (
+        isinstance(data, dict)
+        and data.get("schema_version") == DELETION_RECEIPT_SCHEMA_V2
+        and isinstance(data.get("splice_merkle_proof"), dict)
+    )
+    proof_bytes_val = (
+        int(data["splice_merkle_proof"]["proof_bytes"])
+        if has_splice and type(data["splice_merkle_proof"].get("proof_bytes")) is int
+        else None
+    )
+    out: Dict[str, Any] = {
         "ok": ok,
         "receipt_path": str(Path(receipt_path)),
+        "schema_version": data.get("schema_version") if isinstance(data, dict) else None,
         "receipt_id": data.get("receipt_id") if isinstance(data, dict) else None,
         "repo_id": data.get("repo_id") if isinstance(data, dict) else None,
         "branch": data.get("branch") if isinstance(data, dict) else None,
         "issuer_public_key": data.get("issuer_public_key") if isinstance(data, dict) else None,
+        "splice_merkle_verified": bool(ok and has_splice),
         "errors": errs,
     }
+    if proof_bytes_val is not None:
+        out["proof_bytes"] = proof_bytes_val
+    return out
 
 
 __all__ = [
