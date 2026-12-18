@@ -5,11 +5,16 @@
 
 from __future__ import annotations
 
-import tomllib
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 stdlib fallback
+    tomllib = None
 
 import numpy as np
 
@@ -87,14 +92,23 @@ class TestV10CompatAndPackaging(unittest.TestCase):
 
     def test_02_pyproject_version_and_release_metadata_consistency(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        proj = data["project"]
-        self.assertEqual(proj["name"], "jubilee-git")
-        self.assertEqual(proj["version"], jubilee_git.__version__)
-        self.assertEqual(proj["version"], jit_cli.__version__)
-        self.assertEqual(proj["license"], "Apache-2.0")
-        self.assertEqual(proj["scripts"]["jit"], "jubilee_git.cli:main")
-        self.assertEqual(proj["scripts"]["jubilee-git"], "jubilee_git.cli:main")
+        raw_toml = (root / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            data = tomllib.loads(raw_toml)
+            proj = data["project"]
+            self.assertEqual(proj["name"], "jubilee-git")
+            self.assertEqual(proj["version"], jubilee_git.__version__)
+            self.assertEqual(proj["version"], jit_cli.__version__)
+            self.assertEqual(proj["license"], "Apache-2.0")
+            self.assertEqual(proj["scripts"]["jit"], "jubilee_git.cli:main")
+            self.assertEqual(proj["scripts"]["jubilee-git"], "jubilee_git.cli:main")
+        else:
+            self.assertRegex(raw_toml, r'(?m)^name\s*=\s*"jubilee-git"$')
+            self.assertRegex(raw_toml, rf'(?m)^version\s*=\s*"{re.escape(jubilee_git.__version__)}"$')
+            self.assertEqual(jubilee_git.__version__, jit_cli.__version__)
+            self.assertRegex(raw_toml, r'(?m)^license\s*=\s*"Apache-2\.0"$')
+            self.assertIn('jit = "jubilee_git.cli:main"', raw_toml)
+            self.assertIn('jubilee-git = "jubilee_git.cli:main"', raw_toml)
         self.assertTrue((root / "LICENSE").is_file())
         self.assertTrue((root / "README.md").is_file())
         self.assertTrue((root / "src" / "jubilee_git" / "py.typed").is_file())
