@@ -1,0 +1,78 @@
+name: CI — Tests, Demo & Wheel Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-matrix:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install runtime dependencies and editable package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run full unittest suite under -O -B -W error
+        run: |
+          python -O -B -W error -m unittest discover -s tests -v
+
+      - name: Run built-in 60-second showcase
+        run: |
+          jit --version
+          jit demo
+
+  package-check:
+    name: Build & Validate PEP 517 Wheel + Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build>=1.2.2" "twine>=6.1.0"
+
+      - name: Build sdist and wheel + strict twine check
+        run: |
+          rm -rf dist build
+          python -m build --sdist --wheel --outdir dist
+          twine check --strict dist/*
+
+      - name: Verify clean wheel installation and CLI entrypoints
+        shell: bash
+        run: |
+          SMOKE_TMP="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_TMP"' EXIT
+          python -m venv "$SMOKE_TMP/venv"
+          "$SMOKE_TMP/venv/bin/python" -m pip install --upgrade pip
+          "$SMOKE_TMP/venv/bin/python" -m pip install dist/jubilee_git-*.whl
+          "$SMOKE_TMP/venv/bin/jit" --version
+          "$SMOKE_TMP/venv/bin/jubilee-git" --version
+          "$SMOKE_TMP/venv/bin/jit" demo

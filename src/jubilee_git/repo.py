@@ -1,0 +1,1692 @@
+"""Core `JitRepo` engine — Git for AI Agent Memory backed by Apache-2.0 `jubilee-ai`.
+
+Wraps `TwoWorldHybridMemory`, `CStarTwoPhaseSemilattice`, and `jubilee_ai._ed25519` to provide:
+  - Strict `D_audit ->> D_serve` on-disk separation (`.jit/audit/` vs `.jit/serve/`).
+  - Exact `Hot == Cold` (`DelSHA == 0`) unlearning across all `k!` survivor insertion orders.
+  - Provenance DAG tracking & transitive `--cascade` excision.
+  - Permanent `Sticky C*` anti-resurrection blocking same-ID, alias/new-ID duplicate-content
+    (even under homoglyph/zero-width obfuscation), and tainted-descendant commits.
+  - Always-active standing zero-cue rules (`P`-lane registry) sorted canonically by `(priority, item_id)`.
+  - Offline-verifiable RFC 8032 Ed25519 Deletion Receipts + optional zero-plaintext external witnessing.
+
+Zero `assert` statements (`python -O -B` safe).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import math
+import os
+import random
+import re
+import secrets
+import threading
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+
+import numpy as np
+
+from jubilee_ai.audit_ledger import (
+    CStarTwoPhaseSemilattice,
+    canonical_json_bytes,
+    sha256_bytes,
+)
+from jubilee_ai.hybrid_memory import (
+    ExactBM25MemoryStore,
+    TwoWorldHybridMemory,
+    _normalize_bm25_text,
+)
+
+try:
+    from jubilee_ai.hybrid_memory import extract_structured_ids as _native_extract_structured_ids
+except ImportError:
+    _native_extract_structured_ids = None
+
+_HAS_NATIVE_DUAL_RRF: bool = hasattr(TwoWorldHybridMemory, "retrieve_dual_rrf")
+_BM25_HAS_STRUCTURED_ID_GUARD: bool = (
+    "require_structured_id_hit" in inspect.signature(ExactBM25MemoryStore.retrieve).parameters
+)
+_COMPAT_IDENT_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_./:=][a-z0-9]+)*")
+_COMPAT_STRUCTURED_ID_RE = re.compile(r"(?=.*[a-z])(?=.*[0-9])[a-z0-9]+(?:[-_./:=][a-z0-9]+)+")
+
+
+def _extract_structured_ids_compat(text: str) -> List[str]:
+    if _native_extract_structured_ids is not None:
+        return list(_native_extract_structured_ids(text))
+    low = _normalize_bm25_text(text).lower()
+    seen: Set[str] = set()
+    out: List[str] = []
+    for tok in _COMPAT_IDENT_TOKEN_RE.findall(low):
+        if _COMPAT_STRUCTURED_ID_RE.fullmatch(tok) and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _retrieve_bm25_compat(
+    memory: TwoWorldHybridMemory,
+    query_text: str,
+    *,
+    top_k: int,
+    require_structured_id_hit: bool,
+) -> List[Tuple[str, float, str]]:
+    if _BM25_HAS_STRUCTURED_ID_GUARD:
+        return memory.bm25.retrieve(
+            query_text,
+            top_k=top_k,
+            require_structured_id_hit=require_structured_id_hit,
+        )
+    if require_structured_id_hit:
+        sids_in_q = _extract_structured_ids_compat(query_text)
+        if sids_in_q:
+            with memory.bm25._lock:
+                memory.bm25._sync_cstar_locked()
+                if not any(memory.bm25._df.get(cid, 0) > 0 for cid in sids_in_q):
+                    return []
+    return memory.bm25.retrieve(query_text, top_k=top_k)
+
+
+def _retrieve_dual_rrf_compat(
+    memory: TwoWorldHybridMemory,
+    query_text: str,
+    *,
+    query_embedding: np.ndarray,
+    top_k: int,
+    require_structured_id_hit: bool,
+    use_margin_ood_gate: bool = True,
+) -> List[Tuple[str, float, str, str]]:
+    if _HAS_NATIVE_DUAL_RRF:
+        return memory.retrieve_dual_rrf(
+            query_text,
+            query_embedding=query_embedding,
+            top_k=top_k,
+            require_structured_id_hit=require_structured_id_hit,
+            use_margin_ood_gate=use_margin_ood_gate,
+        )
+    # Order-invariant compatibility fallback for jubilee-ai==10.0.0
+    k_req = max(0, int(top_k))
+    if k_req == 0:
+        return []
+    cand_k = max(k_req, 10)
+    with memory._lock:
+        with memory.bm25._lock:
+            with memory.dense._lock:
+                memory._sync_cstar_locked()
+                if require_structured_id_hit:
+                    sids_in_q = _extract_structured_ids_compat(query_text)
+                    if sids_in_q and not any(memory.bm25._df.get(cid, 0) > 0 for cid in sids_in_q):
+                        return []
+                b_hits = memory.bm25.retrieve(query_text, top_k=cand_k)
+                d_hits: List[Tuple[str, float, str]] = []
+                if use_margin_ood_gate and memory.dense.vectors:
+                    all_d = memory.dense.retrieve(
+                        query_embedding,
+                        top_k=len(memory.dense.vectors),
+                        ood_threshold=-2.0,
+                    )
+                    if all_d:
+                        sims = np.asarray([float(x[1]) for x in all_d], dtype=np.float64)
+                        top1 = float(sims[0])
+                        top2 = float(sims[1]) if sims.size >= 2 else -1.0
+                        margin = top1 - top2 if sims.size >= 2 else top1
+                        if sims.size >= 4:
+                            med = float(np.median(sims))
+                            mad = float(np.median(np.abs(sims - med)))
+                            z_top1 = (top1 - med) / max(1.4826 * mad, 1e-6)
+                        else:
+                            z_top1 = float("inf") if top1 >= 0.56 else 0.0
+                        admitted = (
+                            (math.isfinite(top1) and top1 >= 0.56 and margin >= 0.005)
+                            or (math.isfinite(top1) and top1 >= 0.35 and margin >= 0.008 and z_top1 >= 3.0)
+                        )
+                        if admitted:
+                            d_hits = [x for x in all_d[:cand_k] if float(x[1]) >= 0.35]
+                else:
+                    d_hits = memory.dense.retrieve(query_embedding, top_k=cand_k)
+                if not b_hits and not d_hits:
+                    return []
+                rrf_scores: Dict[str, float] = {}
+                ans_map: Dict[str, str] = {}
+                src_flags: Dict[str, int] = {}
+                for rank, (sid, _sc, ans) in enumerate(b_hits, 1):
+                    rrf_scores[sid] = rrf_scores.get(sid, 0.0) + 1.0 / (60.0 + float(rank))
+                    ans_map[sid] = ans
+                    src_flags[sid] = src_flags.get(sid, 0) | 1
+                for rank, (sid, _sc, ans) in enumerate(d_hits, 1):
+                    rrf_scores[sid] = rrf_scores.get(sid, 0.0) + 1.0 / (60.0 + float(rank))
+                    ans_map[sid] = ans
+                    src_flags[sid] = src_flags.get(sid, 0) | 2
+                ranked = sorted(rrf_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k_req]
+                out: List[Tuple[str, float, str, str]] = []
+                for sid, sc in ranked:
+                    fl = src_flags[sid]
+                    src = "dual_rrf" if fl == 3 else ("bm25" if fl == 1 else "dense")
+                    out.append((sid, sc, ans_map[sid], src))
+                return out
+
+from .crypto import (
+    ED25519_PROVIDER,
+    compute_content_sha256,
+    derive_repo_id,
+    generate_ed25519_keypair,
+    load_ed25519_keypair,
+    load_ed25519_public_key,
+    request_external_witness,
+    save_ed25519_keypair,
+    sign_deletion_receipt,
+    utc_now_iso,
+    verify_deletion_receipt,
+    verify_deletion_receipt_file,
+)
+from .embeddings import DEFAULT_EMBEDDING_DIM, char_ngram_embedding
+from .errors import (
+    JitBranchError,
+    JitDuplicateItemError,
+    JitIntegrityError,
+    JitNotFoundError,
+    JitRepoNotFoundError,
+    JitStickyBlockedError,
+)
+from .storage import (
+    JitPaths,
+    TombstoneRegistry,
+    append_wal_event,
+    atomic_write_json,
+    decode_embedding_f64_b64,
+    encode_embedding_f64_b64,
+    list_branches,
+    read_branch_serve,
+    read_head,
+    read_wal_events,
+    validate_branch_name,
+    validate_item_id,
+    verify_wal_chain,
+    write_branch_serve,
+    write_head,
+)
+
+SERVE_DIGEST_SCHEMA: str = "jubilee.git.serve_digest.v1"
+SERVE_DIGEST_DOMAIN: bytes = b"JUBILEE-GIT-SERVE-DIGEST-V1\x00"
+
+
+@dataclass(frozen=True)
+class FactRecord:
+    """Surviving episodic memory item in `D_serve`."""
+
+    item_id: str
+    text: str
+    source: str = ""
+    parents: Tuple[str, ...] = ()
+    has_embedding: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "text": self.text,
+            "source": self.source,
+            "parents": list(self.parents),
+            "has_embedding": self.has_embedding,
+        }
+
+
+@dataclass(frozen=True)
+class RuleRecord:
+    """Always-active standing zero-cue rule sorted canonically by `(priority, item_id)`."""
+
+    item_id: str
+    text: str
+    priority: int = 1
+    source: str = ""
+    parents: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "text": self.text,
+            "priority": int(self.priority),
+            "source": self.source,
+            "parents": list(self.parents),
+        }
+
+
+@dataclass(frozen=True)
+class QueryHit:
+    """Single retrieved episodic memory hit."""
+
+    item_id: str
+    score: float
+    text: str
+    source: str
+    parents: Tuple[str, ...]
+    retrieval_lane: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "score": float(self.score),
+            "text": self.text,
+            "source": self.source,
+            "parents": list(self.parents),
+            "retrieval_lane": self.retrieval_lane,
+        }
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    """Structured retrieval result with matched facts, always-active rules, and `D_serve` digest."""
+
+    branch: str
+    query: str
+    facts: Tuple[QueryHit, ...]
+    active_rules: Tuple[RuleRecord, ...]
+    serve_digest: str
+    memory_digest: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "branch": self.branch,
+            "query": self.query,
+            "facts": [f.to_dict() for f in self.facts],
+            "active_rules": [r.to_dict() for r in self.active_rules],
+            "serve_digest": self.serve_digest,
+            "memory_digest": self.memory_digest,
+        }
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    """Structured result of committing an episodic fact or standing rule."""
+
+    item_id: str
+    branch: str
+    is_rule: bool
+    priority: Optional[int]
+    source: str
+    parents: Tuple[str, ...]
+    content_sha256: str
+    serve_digest: str
+    memory_digest: str
+    wal_seq: int
+    wal_event_hash: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "branch": self.branch,
+            "is_rule": self.is_rule,
+            "priority": self.priority,
+            "source": self.source,
+            "parents": list(self.parents),
+            "content_sha256": self.content_sha256,
+            "serve_digest": self.serve_digest,
+            "memory_digest": self.memory_digest,
+            "wal_seq": self.wal_seq,
+            "wal_event_hash": self.wal_event_hash,
+        }
+
+
+@dataclass(frozen=True)
+class ForgetResult:
+    """Structured result of exact `Hot == Cold` forgetting with Ed25519 receipt."""
+
+    branch: str
+    root_item_id: str
+    excised_ids: Tuple[str, ...]
+    cascade_descendants: Tuple[str, ...]
+    pre_serve_digest: str
+    post_serve_digest: str
+    pre_memory_digest: str
+    post_memory_digest: str
+    hot_eq_cold_verified: bool
+    sticky_cstar_locked: bool
+    receipt_id: str
+    receipt_file: str
+    exported_receipt_path: Optional[str]
+    receipt: Dict[str, Any]
+    extra_branch_receipts: Tuple[Dict[str, Any], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "branch": self.branch,
+            "root_item_id": self.root_item_id,
+            "excised_ids": list(self.excised_ids),
+            "cascade_descendants": list(self.cascade_descendants),
+            "pre_serve_digest": self.pre_serve_digest,
+            "post_serve_digest": self.post_serve_digest,
+            "pre_memory_digest": self.pre_memory_digest,
+            "post_memory_digest": self.post_memory_digest,
+            "hot_eq_cold_verified": self.hot_eq_cold_verified,
+            "sticky_cstar_locked": self.sticky_cstar_locked,
+            "receipt_id": self.receipt_id,
+            "receipt_file": self.receipt_file,
+            "exported_receipt_path": self.exported_receipt_path,
+            "receipt": self.receipt,
+        }
+        if self.extra_branch_receipts:
+            out["extra_branch_receipts"] = list(self.extra_branch_receipts)
+        return out
+
+
+@dataclass(frozen=True)
+class BranchStatus:
+    """Repository and active-branch inspection summary."""
+
+    repo_id: str
+    repo_path: str
+    branch: str
+    head: str
+    branches: Tuple[str, ...]
+    fact_count: int
+    dense_fact_count: int
+    rule_count: int
+    branch_tombstone_count: int
+    total_tombstone_count: int
+    receipt_count: int
+    wal_events: int
+    serve_digest: str
+    memory_digest: str
+    issuer_public_key: str
+    ed25519_provider: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "repo_id": self.repo_id,
+            "repo_path": self.repo_path,
+            "branch": self.branch,
+            "head": self.head,
+            "branches": list(self.branches),
+            "fact_count": self.fact_count,
+            "dense_fact_count": self.dense_fact_count,
+            "rule_count": self.rule_count,
+            "branch_tombstone_count": self.branch_tombstone_count,
+            "total_tombstone_count": self.total_tombstone_count,
+            "receipt_count": self.receipt_count,
+            "wal_events": self.wal_events,
+            "serve_digest": self.serve_digest,
+            "memory_digest": self.memory_digest,
+            "issuer_public_key": self.issuer_public_key,
+            "ed25519_provider": self.ed25519_provider,
+        }
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    """Full cryptographic and `Hot == Cold` k! permutation audit report."""
+
+    ok: bool
+    repo_id: str
+    branch: str
+    wal_ok: bool
+    wal_event_count: int
+    wal_tip_hash: str
+    hot_eq_cold_ok: bool
+    permutations_tested: int
+    del_sha_zero: bool
+    serve_digest: str
+    memory_digest: str
+    zero_tombstone_leak_ok: bool
+    receipts_ok: bool
+    receipts_checked: int
+    errors: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "repo_id": self.repo_id,
+            "branch": self.branch,
+            "wal_ok": self.wal_ok,
+            "wal_event_count": self.wal_event_count,
+            "wal_tip_hash": self.wal_tip_hash,
+            "hot_eq_cold_ok": self.hot_eq_cold_ok,
+            "permutations_tested": self.permutations_tested,
+            "del_sha_zero": self.del_sha_zero,
+            "serve_digest": self.serve_digest,
+            "memory_digest": self.memory_digest,
+            "zero_tombstone_leak_ok": self.zero_tombstone_leak_ok,
+            "receipts_ok": self.receipts_ok,
+            "receipts_checked": self.receipts_checked,
+            "errors": list(self.errors),
+        }
+
+
+class _BranchRuntime:
+    """In-memory hot runtime for one branch, synchronized with `.jit/serve/branches/<branch>.json`."""
+
+    def __init__(
+        self,
+        *,
+        branch: str,
+        embedding_dim: int,
+        cstar: CStarTwoPhaseSemilattice,
+        memory: TwoWorldHybridMemory,
+        facts_meta: Dict[str, Dict[str, Any]],
+        rules: Dict[str, Dict[str, Any]],
+        disk_sig: Tuple[int, int, str],
+    ) -> None:
+        self.branch = branch
+        self.embedding_dim = int(embedding_dim)
+        self.cstar = cstar
+        self.memory = memory
+        self.facts_meta = facts_meta
+        self.rules = rules
+        self.disk_sig = disk_sig
+
+
+def resolve_jit_dir(path: Optional[Union[str, Path]] = None, *, for_init: bool = False) -> Path:
+    """Resolve a `.jit` repository directory cleanly across Windows, macOS, and Linux."""
+    if path is None:
+        env_dir = os.environ.get("JIT_DIR") or os.environ.get("JIT_REPO")
+        if env_dir:
+            p = Path(env_dir).expanduser()
+        else:
+            p = Path.cwd() / ".jit"
+    else:
+        p = Path(path).expanduser()
+
+    if for_init:
+        return p.resolve()
+
+    if (p / "audit").is_dir() and (p / "serve").is_dir():
+        return p.resolve()
+    if (p / ".jit" / "audit").is_dir() and (p / ".jit" / "serve").is_dir():
+        return (p / ".jit").resolve()
+    if p.name == ".jit":
+        return p.resolve()
+    return (p / ".jit").resolve()
+
+
+def _file_signature(path: Path, extra_path: Optional[Path] = None) -> Tuple[int, int, str]:
+    st = path.stat()
+    h = hashlib.sha256(path.read_bytes())
+    size = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+    if extra_path is not None and extra_path.is_file():
+        st2 = extra_path.stat()
+        h.update(b"\x00")
+        h.update(extra_path.read_bytes())
+        size += int(st2.st_size)
+        mtime_ns = max(mtime_ns, int(st2.st_mtime_ns))
+    return (mtime_ns, size, h.hexdigest())
+
+
+def _compute_branch_serve_digest(
+    memory: TwoWorldHybridMemory,
+    facts_meta: Mapping[str, Mapping[str, Any]],
+    rules: Mapping[str, Mapping[str, Any]],
+) -> Tuple[str, str]:
+    """Compute `(serve_digest, memory_digest)` with zero tombstone leakage and zero order dependence."""
+    mem_digest = memory.canonical_digest()
+    projection = {
+        "schema_version": SERVE_DIGEST_SCHEMA,
+        "hybrid_memory_digest": mem_digest,
+        "fact_provenance": [
+            {
+                "item_id": sid,
+                "source": str(facts_meta[sid].get("source", "")),
+                "parents": sorted(set(str(p) for p in facts_meta[sid].get("parents", ()))),
+            }
+            for sid in sorted(facts_meta.keys())
+        ],
+        "active_rules": [
+            {
+                "item_id": str(r["item_id"]),
+                "priority": int(r["priority"]),
+                "text": str(r["text"]),
+                "source": str(r.get("source", "")),
+                "parents": sorted(set(str(p) for p in r.get("parents", ()))),
+            }
+            for r in sorted(rules.values(), key=lambda x: (int(x["priority"]), str(x["item_id"])))
+        ],
+    }
+    serve_digest = sha256_bytes(SERVE_DIGEST_DOMAIN + canonical_json_bytes(projection))
+    return serve_digest, mem_digest
+
+
+def _build_cold_memory_from_facts(
+    facts_list: Sequence[Mapping[str, Any]],
+    *,
+    embedding_dim: int,
+) -> TwoWorldHybridMemory:
+    """Build a fresh cold `TwoWorldHybridMemory` from surviving facts in the given sequence order."""
+    cold_cstar = CStarTwoPhaseSemilattice()
+    cold_mem = TwoWorldHybridMemory(
+        dim_e=int(embedding_dim),
+        cstar=cold_cstar,
+        bm25_ood_threshold=0.0,
+        dense_ood_threshold=0.50,
+    )
+    for item in facts_list:
+        sid = str(item["item_id"])
+        txt = str(item["text"])
+        emb_b64 = item.get("embedding_f64_b64")
+        emb = decode_embedding_f64_b64(emb_b64, int(embedding_dim)) if emb_b64 is not None else None
+        admitted = cold_mem.enroll_fact(sid, txt, embedding=emb, answer=txt)
+        if not admitted:
+            raise JitIntegrityError(f"Cold rebuild rejected surviving fact {sid!r}.")
+    return cold_mem
+
+
+class JitRepo:
+    """Local-first Git-for-AI-Memory repository powered by Apache-2.0 `jubilee-ai`."""
+
+    def __init__(self, jit_dir: Union[str, Path]) -> None:
+        self.paths = JitPaths(Path(jit_dir).resolve())
+        self._lock = threading.RLock()
+        self._runtimes: Dict[str, _BranchRuntime] = {}
+        self._pub32 = load_ed25519_public_key(self.paths.keys_dir)
+        self.repo_id = derive_repo_id(self._pub32)
+
+    @property
+    def root(self) -> Path:
+        return self.paths.root
+
+    @property
+    def issuer_public_key_hex(self) -> str:
+        return self._pub32.hex()
+
+    @classmethod
+    def init(
+        cls,
+        path: Optional[Union[str, Path]] = None,
+        *,
+        default_branch: str = "main",
+        embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+        exist_ok: bool = False,
+    ) -> "JitRepo":
+        """Initialize a new Two-World `.jit/` repository on disk."""
+        clean_branch = validate_branch_name(default_branch)
+        dim_i = int(embedding_dim)
+        if dim_i <= 0:
+            raise ValueError(f"embedding_dim must be > 0 (got {embedding_dim!r}).")
+
+        jit_dir = resolve_jit_dir(path, for_init=True)
+        paths = JitPaths(jit_dir)
+        already_initialized = (paths.keys_dir / "issuer_ed25519.pub").is_file() and paths.head_path.is_file()
+        if already_initialized:
+            if exist_ok:
+                return cls.open(jit_dir)
+            raise JitBranchError(f"Repository already initialized at {jit_dir}")
+
+        paths.audit_dir.mkdir(parents=True, exist_ok=True)
+        paths.keys_dir.mkdir(parents=True, exist_ok=True)
+        paths.receipts_dir.mkdir(parents=True, exist_ok=True)
+        paths.serve_dir.mkdir(parents=True, exist_ok=True)
+        paths.branches_dir.mkdir(parents=True, exist_ok=True)
+
+        seed32, pub32 = generate_ed25519_keypair()
+        save_ed25519_keypair(paths.keys_dir, seed32, pub32)
+
+        tombstones = TombstoneRegistry()
+        tombstones.ensure_branch(clean_branch)
+        tombstones.save(paths.tombstones_path)
+
+        write_branch_serve(
+            paths,
+            branch=clean_branch,
+            embedding_dim=dim_i,
+            facts=(),
+            rules=(),
+        )
+        write_head(paths, clean_branch)
+
+        append_wal_event(
+            paths.wal_path,
+            event_type="BRANCH_CREATE",
+            branch=clean_branch,
+            item_id=clean_branch,
+            parent_ids=(),
+            source_uri="jit://init",
+            content_sha256="",
+            metadata={"from_branch": None, "embedding_dim": dim_i},
+        )
+        return cls(jit_dir)
+
+    @classmethod
+    def open(cls, path: Optional[Union[str, Path]] = None) -> "JitRepo":
+        """Open an existing `.jit/` repository."""
+        jit_dir = resolve_jit_dir(path, for_init=False)
+        paths = JitPaths(jit_dir)
+        if not (paths.audit_dir.is_dir() and paths.serve_dir.is_dir() and paths.head_path.is_file()):
+            raise JitRepoNotFoundError(
+                f"No initialized jubilee-git repository found at {jit_dir}. Run `jit init` first."
+            )
+        return cls(jit_dir)
+
+    @classmethod
+    def open_or_init(
+        cls,
+        path: Optional[Union[str, Path]] = None,
+        *,
+        default_branch: str = "main",
+        embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+    ) -> "JitRepo":
+        """Open an existing `.jit/` repository or initialize one cleanly if absent."""
+        jit_dir = resolve_jit_dir(path, for_init=False)
+        paths = JitPaths(jit_dir)
+        if paths.audit_dir.is_dir() and paths.serve_dir.is_dir() and paths.head_path.is_file():
+            return cls(jit_dir)
+        return cls.init(jit_dir, default_branch=default_branch, embedding_dim=embedding_dim, exist_ok=True)
+
+    def active_branch(self) -> str:
+        """Return active HEAD branch name."""
+        with self._lock:
+            return read_head(self.paths)
+
+    def _resolve_branch_locked(self, branch: Optional[str]) -> str:
+        if branch is None:
+            return read_head(self.paths)
+        clean = validate_branch_name(branch)
+        if not self.paths.branch_path(clean).is_file():
+            raise JitBranchError(f"Branch {clean!r} does not exist.")
+        return clean
+
+    def _load_tombstones_locked(self) -> TombstoneRegistry:
+        return TombstoneRegistry.load(self.paths.tombstones_path)
+
+    def _get_runtime_locked(self, branch: str) -> _BranchRuntime:
+        bpath = self.paths.branch_path(branch)
+        if not bpath.is_file():
+            raise JitBranchError(f"Branch {branch!r} does not exist.")
+        cur_sig = _file_signature(bpath, self.paths.tombstones_path)
+        cached = self._runtimes.get(branch)
+        if cached is not None and cached.disk_sig == cur_sig:
+            return cached
+
+        data = read_branch_serve(self.paths, branch)
+        dim_e = int(data["embedding_dim"])
+        tombstones = self._load_tombstones_locked()
+
+        cstar = CStarTwoPhaseSemilattice()
+        # Hydrate Sticky C* tombstones for this branch before enrolling surviving items
+        with cstar._lock:
+            cstar.tombstoned_skills.update(tombstones.branch_item_ids(branch))
+            cstar.tombstoned_roles.update(tombstones.branch_roles(branch))
+            cstar._revision += 1
+
+        memory = TwoWorldHybridMemory(
+            dim_e=dim_e,
+            cstar=cstar,
+            bm25_ood_threshold=0.0,
+            dense_ood_threshold=0.50,
+        )
+        facts_meta: Dict[str, Dict[str, Any]] = {}
+        for item in data["facts"]:
+            sid = str(item["item_id"])
+            txt = str(item["text"])
+            emb_b64 = item.get("embedding_f64_b64")
+            emb = decode_embedding_f64_b64(emb_b64, dim_e) if emb_b64 is not None else None
+            admitted = memory.enroll_fact(sid, txt, embedding=emb, answer=txt)
+            if not admitted:
+                raise JitIntegrityError(
+                    f"Branch {branch!r} D_serve contains tombstoned or duplicate fact {sid!r}."
+                )
+            facts_meta[sid] = {
+                "item_id": sid,
+                "text": txt,
+                "source": str(item.get("source", "")),
+                "parents": sorted(set(str(p) for p in item.get("parents", ()))),
+                "embedding_f64_b64": emb_b64,
+            }
+
+        rules: Dict[str, Dict[str, Any]] = {}
+        for r in data["rules"]:
+            rid = str(r["item_id"])
+            admitted, reason = cstar.enroll(rid, role_key=f"rule_role:{rid}")
+            if not admitted:
+                raise JitIntegrityError(
+                    f"Branch {branch!r} D_serve contains tombstoned or colliding rule {rid!r} ({reason})."
+                )
+            rules[rid] = {
+                "item_id": rid,
+                "text": str(r["text"]),
+                "priority": int(r.get("priority", 1)),
+                "source": str(r.get("source", "")),
+                "parents": sorted(set(str(p) for p in r.get("parents", ()))),
+            }
+
+        rt = _BranchRuntime(
+            branch=branch,
+            embedding_dim=dim_e,
+            cstar=cstar,
+            memory=memory,
+            facts_meta=facts_meta,
+            rules=rules,
+            disk_sig=cur_sig,
+        )
+        self._runtimes[branch] = rt
+        return rt
+
+    def _persist_runtime_locked(self, rt: _BranchRuntime) -> None:
+        write_branch_serve(
+            self.paths,
+            branch=rt.branch,
+            embedding_dim=rt.embedding_dim,
+            facts=list(rt.facts_meta.values()),
+            rules=list(rt.rules.values()),
+        )
+        rt.disk_sig = _file_signature(self.paths.branch_path(rt.branch), self.paths.tombstones_path)
+
+    def load_branch_memory(self, branch: Optional[str] = None) -> TwoWorldHybridMemory:
+        """Load a pure `TwoWorldHybridMemory` strictly from `.jit/serve/branches/<branch>.json`.
+
+        Touches ZERO files in `.jit/audit/`, enforcing strict `D_audit ->> D_serve` separation.
+        """
+        with self._lock:
+            br = self._resolve_branch_locked(branch)
+            data = read_branch_serve(self.paths, br)
+            return _build_cold_memory_from_facts(data["facts"], embedding_dim=int(data["embedding_dim"]))
+
+    def commit(
+        self,
+        text: str,
+        *,
+        item_id: Optional[str] = None,
+        branch: Optional[str] = None,
+        parents: Sequence[str] = (),
+        source: str = "",
+        is_rule: bool = False,
+        priority: int = 1,
+        embedding: Optional[np.ndarray] = None,
+        use_char_ngram_fallback: bool = False,
+    ) -> CommitResult:
+        """Commit an episodic fact (`is_rule=False`) or standing zero-cue rule (`is_rule=True`).
+
+        Enforces `Sticky C*` against:
+          1. Direct `item_id` re-enrollment,
+          2. Normalized canonical `content_sha256` resurrection under a brand-new alias ID
+             (including homoglyph/zero-width obfuscated duplicates), AND
+          3. Tainted descendants referencing any tombstoned parent in `parents`.
+        """
+        if type(text) is not str or not text.strip():
+            raise ValueError("Committed memory text must be a non-empty string.")
+        if type(is_rule) is not bool:
+            raise ValueError("is_rule must be a strict bool.")
+        if type(priority) is not int:
+            raise ValueError("priority must be a strict int.")
+        if type(source) is not str:
+            raise ValueError("source must be a string.")
+        if is_rule and embedding is not None:
+            raise ValueError("Standing rules (`is_rule=True`) do not take dense embeddings.")
+
+        with self._lock:
+            br = self._resolve_branch_locked(branch)
+            rt = self._get_runtime_locked(br)
+            tombstones = self._load_tombstones_locked()
+            tomb_ids = tombstones.branch_item_ids(br)
+            tomb_hashes = tombstones.branch_content_hashes(br)
+
+            if item_id is None:
+                prefix = "rule_" if is_rule else "mem_"
+                while True:
+                    cand = f"{prefix}{secrets.token_hex(6)}"
+                    if cand not in tomb_ids and cand not in rt.facts_meta and cand not in rt.rules:
+                        sid = cand
+                        break
+            else:
+                sid = validate_item_id(item_id)
+
+            parent_list = sorted(set(validate_item_id(p) for p in parents))
+            if sid in parent_list:
+                raise ValueError(f"Item {sid!r} cannot list itself as a provenance parent.")
+
+            c_hash = compute_content_sha256(text)
+
+            # 1) Sticky C* check on item_id
+            if sid in tomb_ids or sid in rt.cstar.tombstoned_skills:
+                raise JitStickyBlockedError(
+                    f"Sticky C* blocked commit: item_id {sid!r} was permanently forgotten on branch {br!r}.",
+                    reason="REJECT_TOMBSTONED_ITEM_ID",
+                    item_id=sid,
+                    blocked_by=sid,
+                )
+
+            # 2) Sticky C* check on normalized canonical content_sha256 (blocks alias/new-ID zombie resurrection!)
+            if c_hash in tomb_hashes:
+                raise JitStickyBlockedError(
+                    f"Sticky C* blocked commit: normalized content hash {c_hash[:16]}... "
+                    f"matches permanently forgotten content on branch {br!r} (zombie alias {sid!r} rejected).",
+                    reason="REJECT_TOMBSTONED_CONTENT",
+                    item_id=sid,
+                    blocked_by=c_hash,
+                )
+
+            # 3) Sticky C* check on every provenance parent (blocks tainted descendants!)
+            for p_id in parent_list:
+                if p_id in tomb_ids or p_id in rt.cstar.tombstoned_skills:
+                    raise JitStickyBlockedError(
+                        f"Sticky C* blocked commit: parent {p_id!r} was permanently forgotten on branch {br!r} "
+                        f"(tainted descendant {sid!r} rejected).",
+                        reason="REJECT_TAINTED_PARENT",
+                        item_id=sid,
+                        blocked_by=p_id,
+                    )
+                if p_id not in rt.facts_meta and p_id not in rt.rules:
+                    raise JitNotFoundError(
+                        f"Provenance parent {p_id!r} does not exist on branch {br!r}."
+                    )
+
+            # 4) Reject active duplicate item_id
+            if sid in rt.facts_meta or sid in rt.rules:
+                raise JitDuplicateItemError(
+                    f"Item {sid!r} already exists on branch {br!r}."
+                )
+
+            # 5) Route to P-lane standing rules or N-lane TwoWorldHybridMemory
+            if is_rule:
+                admitted, reason = rt.cstar.enroll(sid, role_key=f"rule_role:{sid}")
+                if not admitted:
+                    raise JitStickyBlockedError(
+                        f"Sticky C* rejected rule {sid!r}: {reason}.",
+                        reason=reason,
+                        item_id=sid,
+                        blocked_by=sid,
+                    )
+                rt.rules[sid] = {
+                    "item_id": sid,
+                    "text": text,
+                    "priority": int(priority),
+                    "source": source,
+                    "parents": parent_list,
+                }
+            else:
+                emb_arr: Optional[np.ndarray] = None
+                emb_b64: Optional[str] = None
+                if embedding is not None:
+                    emb_b64 = encode_embedding_f64_b64(embedding)
+                    arr_dim = int(np.asarray(embedding).reshape(-1).size)
+                    if len(rt.memory.dense.vectors) == 0 and arr_dim != rt.embedding_dim:
+                        # Adopt caller's embedding dimension cleanly before any dense vectors are stored
+                        rt.embedding_dim = arr_dim
+                        new_mem = TwoWorldHybridMemory(
+                            dim_e=arr_dim,
+                            cstar=rt.cstar,
+                            bm25_ood_threshold=0.0,
+                            dense_ood_threshold=0.50,
+                        )
+                        # Re-hydrate existing BM25-only facts into the resized hybrid memory
+                        for existing_sid in sorted(rt.facts_meta.keys()):
+                            existing_txt = rt.facts_meta[existing_sid]["text"]
+                            ok_re = new_mem.enroll_fact(
+                                existing_sid,
+                                existing_txt,
+                                embedding=None,
+                                answer=existing_txt,
+                                check_cstar=False,
+                            )
+                            if not ok_re:
+                                raise JitIntegrityError(
+                                    f"Failed to re-attach BM25 fact {existing_sid!r} after dim resize."
+                                )
+                        rt.memory = new_mem
+                    elif arr_dim != rt.embedding_dim:
+                        raise ValueError(
+                            f"Embedding dim mismatch on branch {br!r}: expected {rt.embedding_dim}, got {arr_dim}."
+                        )
+                    emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
+                elif use_char_ngram_fallback:
+                    vec = char_ngram_embedding(text, dim=rt.embedding_dim)
+                    emb_b64 = encode_embedding_f64_b64(vec)
+                    emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
+
+                admitted = rt.memory.enroll_fact(sid, text, embedding=emb_arr, answer=text)
+                if not admitted:
+                    raise JitStickyBlockedError(
+                        f"Sticky C* rejected fact {sid!r} on branch {br!r}.",
+                        reason="REJECT_CSTAR_ADMISSION",
+                        item_id=sid,
+                        blocked_by=sid,
+                    )
+                rt.facts_meta[sid] = {
+                    "item_id": sid,
+                    "text": text,
+                    "source": source,
+                    "parents": parent_list,
+                    "embedding_f64_b64": emb_b64,
+                }
+
+            self._persist_runtime_locked(rt)
+            serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+            wal_ev = append_wal_event(
+                self.paths.wal_path,
+                event_type="RULE_ADD" if is_rule else "COMMIT",
+                branch=br,
+                item_id=sid,
+                parent_ids=parent_list,
+                source_uri=source,
+                content_sha256=c_hash,
+                metadata={
+                    "is_rule": is_rule,
+                    "priority": int(priority) if is_rule else None,
+                    "has_embedding": (not is_rule) and (rt.facts_meta[sid]["embedding_f64_b64"] is not None),
+                    "serve_digest": serve_digest,
+                    "memory_digest": mem_digest,
+                },
+            )
+
+            return CommitResult(
+                item_id=sid,
+                branch=br,
+                is_rule=is_rule,
+                priority=int(priority) if is_rule else None,
+                source=source,
+                parents=tuple(parent_list),
+                content_sha256=c_hash,
+                serve_digest=serve_digest,
+                memory_digest=mem_digest,
+                wal_seq=int(wal_ev["seq"]),
+                wal_event_hash=str(wal_ev["event_hash"]),
+            )
+
+    def get_active_rules(self, *, branch: Optional[str] = None) -> List[RuleRecord]:
+        """Return all active standing zero-cue rules sorted canonically by `(priority, item_id)`."""
+        with self._lock:
+            br = self._resolve_branch_locked(branch)
+            rt = self._get_runtime_locked(br)
+            ordered = sorted(rt.rules.values(), key=lambda r: (int(r["priority"]), str(r["item_id"])))
+            return [
+                RuleRecord(
+                    item_id=str(r["item_id"]),
+                    text=str(r["text"]),
+                    priority=int(r["priority"]),
+                    source=str(r.get("source", "")),
+                    parents=tuple(r.get("parents", ())),
+                )
+                for r in ordered
+            ]
+
+    def query(
+        self,
+        query_text: str,
+        *,
+        branch: Optional[str] = None,
+        top_k: int = 5,
+        include_rules: bool = True,
+        query_embedding: Optional[np.ndarray] = None,
+        use_char_ngram_fallback: bool = False,
+        require_structured_id_hit: bool = True,
+    ) -> QueryResult:
+        """Query episodic memory (`N`-lane) and standing zero-cue rules (`P`-lane).
+
+        Protected by Jubilee's Unicode homoglyph/zero-width sanitizer and clean OOD abstention
+        (returns `facts=()` on non-matching queries or missing structured alphanumeric IDs).
+        """
+        if type(query_text) is not str:
+            raise ValueError("query_text must be a string.")
+        k_req = max(0, int(top_k))
+        with self._lock:
+            br = self._resolve_branch_locked(branch)
+            rt = self._get_runtime_locked(br)
+            serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+            hits: List[QueryHit] = []
+            if k_req > 0 and query_text.strip():
+                q_emb = query_embedding
+                if q_emb is None and use_char_ngram_fallback and len(rt.memory.dense.vectors) > 0:
+                    q_emb = char_ngram_embedding(query_text, dim=rt.embedding_dim)
+
+                if q_emb is not None and len(rt.memory.dense.vectors) > 0:
+                    raw_hits = _retrieve_dual_rrf_compat(
+                        rt.memory,
+                        query_text,
+                        query_embedding=q_emb,
+                        top_k=k_req,
+                        require_structured_id_hit=require_structured_id_hit,
+                        use_margin_ood_gate=True,
+                    )
+                    for sid, score, _ans, lane in raw_hits:
+                        meta = rt.facts_meta[sid]
+                        hits.append(
+                            QueryHit(
+                                item_id=sid,
+                                score=float(score),
+                                text=str(meta["text"]),
+                                source=str(meta.get("source", "")),
+                                parents=tuple(meta.get("parents", ())),
+                                retrieval_lane=str(lane),
+                            )
+                        )
+                else:
+                    raw_bm25 = _retrieve_bm25_compat(
+                        rt.memory,
+                        query_text,
+                        top_k=k_req,
+                        require_structured_id_hit=require_structured_id_hit,
+                    )
+                    for sid, score, _ans in raw_bm25:
+                        meta = rt.facts_meta[sid]
+                        hits.append(
+                            QueryHit(
+                                item_id=sid,
+                                score=float(score),
+                                text=str(meta["text"]),
+                                source=str(meta.get("source", "")),
+                                parents=tuple(meta.get("parents", ())),
+                                retrieval_lane="bm25",
+                            )
+                        )
+
+            rules_out: Tuple[RuleRecord, ...] = ()
+            if include_rules:
+                ordered = sorted(rt.rules.values(), key=lambda r: (int(r["priority"]), str(r["item_id"])))
+                rules_out = tuple(
+                    RuleRecord(
+                        item_id=str(r["item_id"]),
+                        text=str(r["text"]),
+                        priority=int(r["priority"]),
+                        source=str(r.get("source", "")),
+                        parents=tuple(r.get("parents", ())),
+                    )
+                    for r in ordered
+                )
+
+            return QueryResult(
+                branch=br,
+                query=query_text,
+                facts=tuple(hits),
+                active_rules=rules_out,
+                serve_digest=serve_digest,
+                memory_digest=mem_digest,
+            )
+
+    def _compute_descendants_locked(self, rt: _BranchRuntime, root_id: str) -> List[str]:
+        """Compute exact transitive closure of descendants in the branch provenance DAG."""
+        children: Dict[str, Set[str]] = {}
+        for sid, meta in rt.facts_meta.items():
+            for p_id in meta.get("parents", ()):
+                children.setdefault(str(p_id), set()).add(sid)
+        for rid, meta in rt.rules.items():
+            for p_id in meta.get("parents", ()):
+                children.setdefault(str(p_id), set()).add(rid)
+
+        visited: Set[str] = {root_id}
+        queue: deque[str] = deque([root_id])
+        descendants: List[str] = []
+        while queue:
+            cur = queue.popleft()
+            for child in sorted(children.get(cur, ())):
+                if child not in visited:
+                    visited.add(child)
+                    descendants.append(child)
+                    queue.append(child)
+        return sorted(descendants)
+
+    def _forget_single_branch_locked(
+        self,
+        *,
+        br: str,
+        sid: str,
+        cascade: bool,
+        reason: str,
+        receipt_path: Optional[Union[str, Path]],
+        witness_url: Optional[str],
+    ) -> ForgetResult:
+        rt = self._get_runtime_locked(br)
+        tombstones = self._load_tombstones_locked()
+
+        if sid not in rt.facts_meta and sid not in rt.rules:
+            if sid in tombstones.branch_item_ids(br):
+                raise JitNotFoundError(
+                    f"Item {sid!r} is already forgotten/tombstoned on branch {br!r}."
+                )
+            raise JitNotFoundError(f"Item {sid!r} not found on branch {br!r}.")
+
+        cascade_descendants = self._compute_descendants_locked(rt, sid) if cascade else []
+        excised_ids = sorted([sid] + cascade_descendants)
+        excised_set = set(excised_ids)
+
+        pre_serve_digest, pre_memory_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+        # Collect content hashes & roles BEFORE excising
+        excised_details: List[Tuple[str, str, str]] = []  # (item_id, content_sha256, role_key)
+        for eid in excised_ids:
+            if eid in rt.facts_meta:
+                txt = str(rt.facts_meta[eid]["text"])
+                role_k = rt.memory.bm25.roles.get(eid, f"skill_role:{eid}")
+                excised_details.append((eid, compute_content_sha256(txt), role_k))
+            elif eid in rt.rules:
+                txt = str(rt.rules[eid]["text"])
+                role_k = rt.cstar.skill_roles.get(eid, f"rule_role:{eid}")
+                excised_details.append((eid, compute_content_sha256(txt), role_k))
+
+        # Atomically excise from live TwoWorldHybridMemory / C* / rules
+        for eid in excised_ids:
+            if eid in rt.facts_meta:
+                rt.memory.hot_excise(eid, update_cstar=True)
+                rt.facts_meta.pop(eid, None)
+            if eid in rt.rules:
+                rt.cstar.excise(eid)
+                rt.rules.pop(eid, None)
+
+        # Strip excised IDs from any surviving item's parents list (zero D_serve tombstone leakage under --no-cascade)
+        for meta in rt.facts_meta.values():
+            if meta["parents"]:
+                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+        for meta in rt.rules.values():
+            if meta["parents"]:
+                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+
+        receipt_id = f"rcpt_{utc_now_iso().replace(':', '').replace('-', '').replace('.', '')}_{secrets.token_hex(4)}"
+        issued_at_utc = utc_now_iso()
+
+        # Permanently lock Sticky C* tombstones (item_ids + normalized content_sha256 + roles)
+        for eid, c_hash, role_k in excised_details:
+            tombstones.add_tombstone(
+                br,
+                item_id=eid,
+                content_hash=c_hash,
+                role_key=role_k,
+                reason=reason,
+                receipt_id=receipt_id,
+                excised_at_utc=issued_at_utc,
+            )
+
+        # Persist D_audit tombstones and D_serve branch atomically
+        tombstones.save(self.paths.tombstones_path)
+        self._persist_runtime_locked(rt)
+
+        post_serve_digest, post_memory_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+        # Immediate Hot == Cold self-check against fresh reversed-order cold survivor rebuild!
+        surviving_facts_rev = [rt.facts_meta[k] for k in reversed(sorted(rt.facts_meta.keys()))]
+        cold_mem = _build_cold_memory_from_facts(surviving_facts_rev, embedding_dim=rt.embedding_dim)
+        cold_serve_digest, cold_memory_digest = _compute_branch_serve_digest(cold_mem, rt.facts_meta, rt.rules)
+        if cold_memory_digest != post_memory_digest or cold_serve_digest != post_serve_digest:
+            raise JitIntegrityError(
+                f"Hot == Cold self-check FAILED after forgetting {sid!r} on branch {br!r}: "
+                f"hot_mem={post_memory_digest} vs cold_mem={cold_memory_digest}"
+            )
+
+        excised_hashes = sorted(set(c_hash for _, c_hash, _ in excised_details))
+
+        wal_forget = append_wal_event(
+            self.paths.wal_path,
+            event_type="FORGET",
+            branch=br,
+            item_id=sid,
+            parent_ids=cascade_descendants,
+            source_uri="",
+            content_sha256=excised_hashes[0] if excised_hashes else "",
+            metadata={
+                "cascade": bool(cascade),
+                "excised_ids": excised_ids,
+                "cascade_descendants": cascade_descendants,
+                "excised_content_sha256": excised_hashes,
+                "reason": str(reason),
+                "pre_serve_digest": pre_serve_digest,
+                "post_serve_digest": post_serve_digest,
+                "pre_memory_digest": pre_memory_digest,
+                "post_memory_digest": post_memory_digest,
+            },
+        )
+
+        seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
+        receipt = sign_deletion_receipt(
+            seed32,
+            pub32,
+            receipt_id=receipt_id,
+            repo_id=self.repo_id,
+            branch=br,
+            root_item_id=sid,
+            excised_ids=excised_ids,
+            cascade=bool(cascade),
+            cascade_descendants=cascade_descendants,
+            excised_content_sha256=excised_hashes,
+            reason=str(reason),
+            issued_at_utc=issued_at_utc,
+            pre_serve_digest=pre_serve_digest,
+            post_serve_digest=post_serve_digest,
+            pre_memory_digest=pre_memory_digest,
+            post_memory_digest=post_memory_digest,
+            surviving_fact_count=len(rt.facts_meta),
+            surviving_rule_count=len(rt.rules),
+            hot_eq_cold_verified=True,
+            del_sha_zero=True,
+            sticky_cstar_locked=True,
+            wal_seq=int(wal_forget["seq"]),
+            wal_tip_hash=str(wal_forget["event_hash"]),
+        )
+
+        ok_self, errs_self = verify_deletion_receipt(receipt, expected_public_key=self.issuer_public_key_hex)
+        if not ok_self:
+            raise JitIntegrityError(f"Self-verification of newly signed receipt failed: {errs_self}")
+
+        archived_path = self.paths.receipt_path(receipt_id)
+        atomic_write_json(archived_path, receipt)
+
+        exported_path_str: Optional[str] = None
+        if receipt_path is not None:
+            exp_p = Path(receipt_path).expanduser().resolve()
+            atomic_write_json(exp_p, receipt)
+            exported_path_str = str(exp_p)
+
+        receipt_sha = sha256_bytes(canonical_json_bytes(receipt))
+        append_wal_event(
+            self.paths.wal_path,
+            event_type="RECEIPT_ISSUED",
+            branch=br,
+            item_id=receipt_id,
+            parent_ids=excised_ids,
+            source_uri=str(archived_path),
+            content_sha256=receipt_sha,
+            metadata={
+                "root_item_id": sid,
+                "for_wal_seq": int(wal_forget["seq"]),
+                "post_serve_digest": post_serve_digest,
+                "witness_requested": witness_url is not None,
+            },
+        )
+
+        # Optional zero-plaintext external witness counter-signature (NEVER called offline!)
+        if witness_url is not None:
+            witness_envelope = request_external_witness(witness_url, receipt)
+            receipt["external_witness"] = witness_envelope
+            atomic_write_json(archived_path, receipt)
+            if exported_path_str is not None:
+                atomic_write_json(Path(exported_path_str), receipt)
+
+        return ForgetResult(
+            branch=br,
+            root_item_id=sid,
+            excised_ids=tuple(excised_ids),
+            cascade_descendants=tuple(cascade_descendants),
+            pre_serve_digest=pre_serve_digest,
+            post_serve_digest=post_serve_digest,
+            pre_memory_digest=pre_memory_digest,
+            post_memory_digest=post_memory_digest,
+            hot_eq_cold_verified=True,
+            sticky_cstar_locked=True,
+            receipt_id=receipt_id,
+            receipt_file=str(archived_path),
+            exported_receipt_path=exported_path_str,
+            receipt=receipt,
+        )
+
+    def forget(
+        self,
+        item_id: str,
+        *,
+        branch: Optional[str] = None,
+        cascade: bool = True,
+        reason: str = "user_forget",
+        receipt_path: Optional[Union[str, Path]] = None,
+        witness_url: Optional[str] = None,
+        all_branches: bool = False,
+    ) -> ForgetResult:
+        """Exact `Hot == Cold` unlearning with provenance cascade, Sticky C* lock, and Ed25519 receipt."""
+        sid = validate_item_id(item_id)
+        if type(cascade) is not bool:
+            raise ValueError("cascade must be a strict bool.")
+        if type(all_branches) is not bool:
+            raise ValueError("all_branches must be a strict bool.")
+        if type(reason) is not str or not reason.strip():
+            raise ValueError("reason must be a non-empty string.")
+
+        with self._lock:
+            primary_br = self._resolve_branch_locked(branch)
+            if not all_branches:
+                return self._forget_single_branch_locked(
+                    br=primary_br,
+                    sid=sid,
+                    cascade=cascade,
+                    reason=reason,
+                    receipt_path=receipt_path,
+                    witness_url=witness_url,
+                )
+
+            all_brs = list_branches(self.paths)
+            containing: List[str] = []
+            for br_name in all_brs:
+                rt = self._get_runtime_locked(br_name)
+                if sid in rt.facts_meta or sid in rt.rules:
+                    containing.append(br_name)
+
+            if not containing:
+                raise JitNotFoundError(f"Item {sid!r} not found on any branch.")
+
+            ordered_targets = [primary_br] + [b for b in containing if b != primary_br] if primary_br in containing else containing
+            primary_res: Optional[ForgetResult] = None
+            extra_receipts: List[Dict[str, Any]] = []
+            collected_tomb_hashes: Set[str] = set()
+            collected_tomb_ids: Set[str] = set()
+
+            for idx, br_name in enumerate(ordered_targets):
+                res = self._forget_single_branch_locked(
+                    br=br_name,
+                    sid=sid,
+                    cascade=cascade,
+                    reason=reason,
+                    receipt_path=receipt_path if idx == 0 else None,
+                    witness_url=witness_url,
+                )
+                collected_tomb_ids.update(res.excised_ids)
+                collected_tomb_hashes.update(res.receipt.get("excised_content_sha256", ()))
+                if idx == 0:
+                    primary_res = res
+                else:
+                    extra_receipts.append(res.receipt)
+
+            # Propagate Sticky C* tombstones to remaining branches that didn't hold the item
+            tombstones = self._load_tombstones_locked()
+            for br_name in all_brs:
+                bucket = tombstones.ensure_branch(br_name)
+                bucket["item_ids"].update(collected_tomb_ids)
+                bucket["content_sha256"].update(collected_tomb_hashes)
+                if br_name in self._runtimes:
+                    with self._runtimes[br_name].cstar._lock:
+                        self._runtimes[br_name].cstar.tombstoned_skills.update(collected_tomb_ids)
+                        self._runtimes[br_name].cstar._revision += 1
+            tombstones.save(self.paths.tombstones_path)
+
+            if primary_res is None:
+                raise JitIntegrityError("Unexpected empty primary forget result.")
+            return ForgetResult(
+                branch=primary_res.branch,
+                root_item_id=primary_res.root_item_id,
+                excised_ids=primary_res.excised_ids,
+                cascade_descendants=primary_res.cascade_descendants,
+                pre_serve_digest=primary_res.pre_serve_digest,
+                post_serve_digest=primary_res.post_serve_digest,
+                pre_memory_digest=primary_res.pre_memory_digest,
+                post_memory_digest=primary_res.post_memory_digest,
+                hot_eq_cold_verified=primary_res.hot_eq_cold_verified,
+                sticky_cstar_locked=primary_res.sticky_cstar_locked,
+                receipt_id=primary_res.receipt_id,
+                receipt_file=primary_res.receipt_file,
+                exported_receipt_path=primary_res.exported_receipt_path,
+                receipt=primary_res.receipt,
+                extra_branch_receipts=tuple(extra_receipts),
+            )
+
+    def branch_create(self, name: str, *, from_branch: Optional[str] = None) -> Dict[str, Any]:
+        """Create a new isolated memory branch forked from `from_branch` (default: HEAD)."""
+        new_br = validate_branch_name(name)
+        with self._lock:
+            src_br = self._resolve_branch_locked(from_branch)
+            if self.paths.branch_path(new_br).is_file():
+                raise JitBranchError(f"Branch {new_br!r} already exists.")
+
+            src_data = read_branch_serve(self.paths, src_br)
+            write_branch_serve(
+                self.paths,
+                branch=new_br,
+                embedding_dim=int(src_data["embedding_dim"]),
+                facts=src_data["facts"],
+                rules=src_data["rules"],
+            )
+
+            # Inherit source branch Sticky C* tombstones so deleted secrets cannot resurrect on forks!
+            tombstones = self._load_tombstones_locked()
+            tombstones.inherit_branch(src_br, new_br)
+            tombstones.save(self.paths.tombstones_path)
+
+            rt_new = self._get_runtime_locked(new_br)
+            serve_digest, mem_digest = _compute_branch_serve_digest(rt_new.memory, rt_new.facts_meta, rt_new.rules)
+
+            wal_ev = append_wal_event(
+                self.paths.wal_path,
+                event_type="BRANCH_CREATE",
+                branch=new_br,
+                item_id=new_br,
+                parent_ids=(src_br,),
+                source_uri=f"jit://branch/{src_br}",
+                content_sha256="",
+                metadata={
+                    "from_branch": src_br,
+                    "fact_count": len(rt_new.facts_meta),
+                    "rule_count": len(rt_new.rules),
+                    "serve_digest": serve_digest,
+                },
+            )
+            return {
+                "branch": new_br,
+                "from_branch": src_br,
+                "fact_count": len(rt_new.facts_meta),
+                "rule_count": len(rt_new.rules),
+                "serve_digest": serve_digest,
+                "memory_digest": mem_digest,
+                "wal_seq": int(wal_ev["seq"]),
+            }
+
+    def checkout(self, name: str) -> Dict[str, Any]:
+        """Switch active HEAD workspace to an existing branch."""
+        target = validate_branch_name(name)
+        with self._lock:
+            if not self.paths.branch_path(target).is_file():
+                raise JitBranchError(f"Branch {target!r} does not exist.")
+            prev = read_head(self.paths)
+            write_head(self.paths, target)
+            rt = self._get_runtime_locked(target)
+            serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+            return {
+                "previous_branch": prev,
+                "branch": target,
+                "fact_count": len(rt.facts_meta),
+                "rule_count": len(rt.rules),
+                "serve_digest": serve_digest,
+                "memory_digest": mem_digest,
+            }
+
+    def list_branches(self) -> Dict[str, Any]:
+        """List all branches and active HEAD."""
+        with self._lock:
+            head = read_head(self.paths)
+            branches = list_branches(self.paths)
+            return {
+                "head": head,
+                "branches": branches,
+            }
+
+    def log(self, *, limit: int = 20, branch: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return recent audit WAL events in reverse chronological order (newest first)."""
+        lim = max(0, int(limit))
+        with self._lock:
+            events = read_wal_events(self.paths.wal_path)
+            if branch is not None:
+                br = validate_branch_name(branch)
+                events = [ev for ev in events if ev.get("branch") == br]
+            events_desc = list(reversed(events))
+            return events_desc[:lim] if lim > 0 else []
+
+    def status(self, *, branch: Optional[str] = None) -> BranchStatus:
+        """Return complete status summary for the active or specified branch."""
+        with self._lock:
+            head = read_head(self.paths)
+            br = self._resolve_branch_locked(branch)
+            rt = self._get_runtime_locked(br)
+            tombstones = self._load_tombstones_locked()
+            serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+            wal_events = read_wal_events(self.paths.wal_path)
+            receipt_files = (
+                [p for p in self.paths.receipts_dir.iterdir() if p.is_file() and p.suffix == ".json"]
+                if self.paths.receipts_dir.is_dir()
+                else []
+            )
+            return BranchStatus(
+                repo_id=self.repo_id,
+                repo_path=str(self.paths.root),
+                branch=br,
+                head=head,
+                branches=tuple(list_branches(self.paths)),
+                fact_count=len(rt.facts_meta),
+                dense_fact_count=len(rt.memory.dense.vectors),
+                rule_count=len(rt.rules),
+                branch_tombstone_count=len(tombstones.branch_item_ids(br)),
+                total_tombstone_count=len(tombstones.all_item_ids()),
+                receipt_count=len(receipt_files),
+                wal_events=len(wal_events),
+                serve_digest=serve_digest,
+                memory_digest=mem_digest,
+                issuer_public_key=self.issuer_public_key_hex,
+                ed25519_provider=ED25519_PROVIDER,
+            )
+
+    def verify(
+        self,
+        *,
+        branch: Optional[str] = None,
+        receipt_path: Optional[Union[str, Path]] = None,
+        permutations: int = 10,
+        seed: int = 20261218,
+    ) -> VerifyResult:
+        """Verify WAL chain, `Hot == Cold` across k! permutations, D_serve isolation, and Ed25519 receipts."""
+        n_perms = max(1, int(permutations))
+        errors: List[str] = []
+
+        with self._lock:
+            br = self._resolve_branch_locked(branch)
+
+            # 1) Audit WAL hash-chain integrity
+            wal_ok, wal_count, wal_tip, wal_errors = verify_wal_chain(self.paths.wal_path)
+            errors.extend(wal_errors)
+
+            # 2) Load live hot runtime AND pure D_serve file independently
+            rt = self._get_runtime_locked(br)
+            serve_data = read_branch_serve(self.paths, br)
+            hot_serve_digest, hot_mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+            # Pure D_serve reload (reads ZERO files from .jit/audit/)
+            pure_serve_mem = self.load_branch_memory(br)
+            pure_mem_digest = pure_serve_mem.canonical_digest()
+
+            hot_eq_cold_ok = pure_mem_digest == hot_mem_digest
+            if not hot_eq_cold_ok:
+                errors.append(
+                    f"Pure D_serve load digest mismatch: pure={pure_mem_digest} != hot={hot_mem_digest}"
+                )
+
+            # Test n_perms random k! survivor insertion orders
+            facts_list = list(serve_data["facts"])
+            prng = random.Random(int(seed))
+            dim_e = int(serve_data["embedding_dim"])
+            for perm_idx in range(n_perms):
+                perm_facts = list(facts_list)
+                if perm_idx == 0:
+                    perm_facts.reverse()
+                else:
+                    prng.shuffle(perm_facts)
+                cold_mem = _build_cold_memory_from_facts(perm_facts, embedding_dim=dim_e)
+                cold_facts_meta = {str(f["item_id"]): f for f in perm_facts}
+                cold_rules = {str(r["item_id"]): r for r in serve_data["rules"]}
+                cold_serve_dig, cold_mem_dig = _compute_branch_serve_digest(cold_mem, cold_facts_meta, cold_rules)
+                if cold_mem_dig != hot_mem_digest or cold_serve_dig != hot_serve_digest:
+                    hot_eq_cold_ok = False
+                    errors.append(
+                        f"Hot == Cold mismatch on k! permutation {perm_idx}: "
+                        f"cold_mem={cold_mem_dig} vs hot_mem={hot_mem_digest}"
+                    )
+                    break
+
+            # 3) Zero tombstoned items / hashes / dangling parent references in D_serve
+            tombstones = self._load_tombstones_locked()
+            tomb_ids = tombstones.branch_item_ids(br)
+            tomb_hashes = tombstones.branch_content_hashes(br)
+            zero_leak_ok = True
+
+            for f in serve_data["facts"]:
+                fid = str(f["item_id"])
+                fhash = compute_content_sha256(str(f["text"]))
+                if fid in tomb_ids:
+                    zero_leak_ok = False
+                    errors.append(f"Tombstoned fact ID {fid!r} leaked into D_serve branch {br!r}.")
+                if fhash in tomb_hashes:
+                    zero_leak_ok = False
+                    errors.append(f"Tombstoned content hash {fhash[:16]}... leaked in fact {fid!r} on branch {br!r}.")
+                for p_id in f.get("parents", ()):
+                    if p_id in tomb_ids:
+                        zero_leak_ok = False
+                        errors.append(f"Tombstoned parent reference {p_id!r} leaked in fact {fid!r} on branch {br!r}.")
+
+            for r in serve_data["rules"]:
+                rid = str(r["item_id"])
+                rhash = compute_content_sha256(str(r["text"]))
+                if rid in tomb_ids:
+                    zero_leak_ok = False
+                    errors.append(f"Tombstoned rule ID {rid!r} leaked into D_serve branch {br!r}.")
+                if rhash in tomb_hashes:
+                    zero_leak_ok = False
+                    errors.append(f"Tombstoned content hash {rhash[:16]}... leaked in rule {rid!r} on branch {br!r}.")
+                for p_id in r.get("parents", ()):
+                    if p_id in tomb_ids:
+                        zero_leak_ok = False
+                        errors.append(f"Tombstoned parent reference {p_id!r} leaked in rule {rid!r} on branch {br!r}.")
+
+            # 4) Offline Ed25519 receipt verification
+            receipts_ok = True
+            receipts_checked = 0
+            if receipt_path is not None:
+                r_ok, r_errs, _ = verify_deletion_receipt_file(Path(receipt_path))
+                receipts_checked = 1
+                if not r_ok:
+                    receipts_ok = False
+                    errors.extend(f"[receipt {receipt_path}] {e}" for e in r_errs)
+            elif self.paths.receipts_dir.is_dir():
+                archived = sorted(
+                    (p for p in self.paths.receipts_dir.iterdir() if p.is_file() and p.suffix == ".json"),
+                    key=lambda p: p.name,
+                )
+                for rfile in archived:
+                    r_ok, r_errs, _ = verify_deletion_receipt_file(
+                        rfile, expected_public_key=self.issuer_public_key_hex
+                    )
+                    receipts_checked += 1
+                    if not r_ok:
+                        receipts_ok = False
+                        errors.extend(f"[receipt {rfile.name}] {e}" for e in r_errs)
+
+            overall_ok = bool(wal_ok and hot_eq_cold_ok and zero_leak_ok and receipts_ok and len(errors) == 0)
+            return VerifyResult(
+                ok=overall_ok,
+                repo_id=self.repo_id,
+                branch=br,
+                wal_ok=wal_ok,
+                wal_event_count=wal_count,
+                wal_tip_hash=wal_tip,
+                hot_eq_cold_ok=hot_eq_cold_ok,
+                permutations_tested=n_perms,
+                del_sha_zero=hot_eq_cold_ok,
+                serve_digest=hot_serve_digest,
+                memory_digest=hot_mem_digest,
+                zero_tombstone_leak_ok=zero_leak_ok,
+                receipts_ok=receipts_ok,
+                receipts_checked=receipts_checked,
+                errors=tuple(errors),
+            )
+
+
+def verify_receipt_offline(
+    receipt_path: Union[str, Path],
+    *,
+    expected_public_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Standalone offline Ed25519 deletion receipt verifier (requires ZERO repo state)."""
+    ok, errs, data = verify_deletion_receipt_file(
+        Path(receipt_path), expected_public_key=expected_public_key
+    )
+    return {
+        "ok": ok,
+        "receipt_path": str(Path(receipt_path)),
+        "receipt_id": data.get("receipt_id") if isinstance(data, dict) else None,
+        "repo_id": data.get("repo_id") if isinstance(data, dict) else None,
+        "branch": data.get("branch") if isinstance(data, dict) else None,
+        "issuer_public_key": data.get("issuer_public_key") if isinstance(data, dict) else None,
+        "errors": errs,
+    }
+
+
+__all__ = [
+    "BranchStatus",
+    "CommitResult",
+    "FactRecord",
+    "ForgetResult",
+    "JitRepo",
+    "QueryHit",
+    "QueryResult",
+    "RuleRecord",
+    "VerifyResult",
+    "resolve_jit_dir",
+    "verify_receipt_offline",
+]

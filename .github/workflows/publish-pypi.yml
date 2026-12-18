@@ -1,0 +1,78 @@
+name: Publish jubilee-git to PyPI (Trusted Publishing)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-distributions:
+    name: Build & Validate PEP 517 Wheel + Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & validation tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "jubilee-ai>=10.0.0" "numpy>=1.24.0" "build>=1.2.2" "twine>=6.1.0"
+
+      - name: Run full release test gate under -O -B -W error
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -O -B -W error -m unittest discover -s tests -v
+          python -O -B -W error -m jubilee_git demo
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist build
+          python -m build --sdist --wheel --outdir dist
+          twine check --strict dist/*
+
+      - name: Smoke-test built wheel in isolated venv
+        shell: bash
+        run: |
+          SMOKE_TMP="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_TMP"' EXIT
+          python -m venv "$SMOKE_TMP/venv"
+          "$SMOKE_TMP/venv/bin/python" -m pip install --upgrade pip
+          "$SMOKE_TMP/venv/bin/python" -m pip install dist/jubilee_git-*.whl
+          "$SMOKE_TMP/venv/bin/jit" --version
+          "$SMOKE_TMP/venv/bin/jubilee-git" --version
+          "$SMOKE_TMP/venv/bin/python" -O -B -W error -m jubilee_git demo
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  pypi-publish:
+    name: Publish to PyPI via OIDC Trusted Publishing
+    needs: [build-distributions]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/jubilee-git
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
