@@ -12,9 +12,12 @@ from .crypto import (
     DELETION_RECEIPT_SCHEMA_V2,
     SPLICE_GIT_DOMAIN_TAG,
     SPLICE_MERKLE_ALGORITHM,
+    batch_excise_native_splice,
     compute_content_sha256,
     compute_splice_branch_config_digest,
     compute_splice_item_commitment,
+    native_splice_available,
+    splice_backend_info,
     splice_radix_available,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
@@ -50,7 +53,7 @@ from .repo import (
     verify_receipt_offline,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ANCHOR_V4_SCHEMA",
@@ -82,14 +85,17 @@ __all__ = [
     "SPLICE_MERKLE_ALGORITHM",
     "VerifyResult",
     "__version__",
+    "batch_excise_native_splice",
     "char_ngram_embedding",
     "compute_content_sha256",
     "compute_splice_branch_config_digest",
     "compute_splice_item_commitment",
     "load_sentence_transformer_embedder",
+    "native_splice_available",
     "resolve_jit_dir",
     "run_demo",
     "run_mcp_stdio_server",
+    "splice_backend_info",
     "splice_radix_available",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",

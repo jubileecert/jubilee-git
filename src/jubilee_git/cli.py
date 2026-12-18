@@ -143,6 +143,40 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Excise and tombstone across every branch in the repository.",
     )
 
+    # 4b. jit forget-batch
+    p_fbatch = sub.add_parser(
+        "forget-batch",
+        parents=[common],
+        help="Atomic GDPR batch Hot==Cold unlearning accelerated by C99 NativeSpliceTree.",
+    )
+    p_fbatch.add_argument("item_ids", nargs="*", help="One or more item IDs to forget in one atomic batch.")
+    p_fbatch.add_argument(
+        "--file",
+        dest="ids_file",
+        default=None,
+        help="Optional newline-delimited file of item IDs to forget.",
+    )
+    p_fbatch.add_argument(
+        "--no-cascade",
+        action="store_true",
+        default=False,
+        help="Do not cascade deletion to provenance DAG descendants.",
+    )
+    p_fbatch.add_argument(
+        "--no-per-item-proofs",
+        action="store_true",
+        default=False,
+        help="Use bulk C99 NativeSpliceTree.delete_batch roots instead of per-item v2 proof envelopes.",
+    )
+    p_fbatch.add_argument("--reason", default="gdpr_batch_forget", help="Audit reason for deletion receipt.")
+    p_fbatch.add_argument("--receipt", dest="receipt_path", default=None, help="Export Ed25519 receipt JSON to PATH.")
+    p_fbatch.add_argument(
+        "--witness-url",
+        default=None,
+        help="Optional external witness URL (posts root hashes ONLY, zero plaintext).",
+    )
+    p_fbatch.add_argument("--branch", default=None, help="Target branch (default: active HEAD).")
+
     # 5. jit branch
     p_branch = sub.add_parser("branch", parents=[common], help="List branches or create a new isolated branch.")
     p_branch.add_argument("name", nargs="?", default=None, help="New branch name to create (omit to list).")
@@ -299,6 +333,40 @@ def _cmd_forget(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
     return 0
 
 
+def _cmd_forget_batch(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool) -> int:
+    repo = JitRepo.open(repo_arg)
+    ids: List[str] = list(ns.item_ids or [])
+    if ns.ids_file is not None:
+        raw_lines = Path(ns.ids_file).expanduser().read_text(encoding="utf-8").splitlines()
+        ids.extend(line.strip() for line in raw_lines if line.strip() and not line.strip().startswith("#"))
+    res = repo.forget_batch(
+        ids,
+        branch=ns.branch,
+        cascade=not bool(ns.no_cascade),
+        reason=str(ns.reason),
+        receipt_path=ns.receipt_path,
+        witness_url=ns.witness_url,
+        generate_per_item_proofs=not bool(ns.no_per_item_proofs),
+    )
+    if use_json:
+        _emit_json(res.to_dict())
+    else:
+        print(f"[{res.branch}] BATCH FORGOTTEN {len(res.excised_ids)} item(s)")
+        print(f"  root_item_id       : {res.root_item_id}")
+        print(f"  pre_serve_digest   : {res.pre_serve_digest[:24]}...")
+        print(f"  post_serve_digest  : {res.post_serve_digest[:24]}...")
+        print(f"  hot_eq_cold        : {'VERIFIED (DelSHA == 0)' if res.hot_eq_cold_verified else 'FAILED'}")
+        print(f"  sticky_cstar       : {'LOCKED' if res.sticky_cstar_locked else 'UNLOCKED'}")
+        print(f"  receipt_id         : {res.receipt_id}")
+        print(f"  receipt_file       : {res.receipt_file}")
+        if isinstance(res.receipt.get("splice_merkle_proof"), dict):
+            pbytes = res.receipt["splice_merkle_proof"].get("proof_bytes")
+            print(f"  splice_merkle_proof: VERIFIED ({pbytes} bytes)")
+        if res.exported_receipt_path:
+            print(f"  exported_receipt   : {res.exported_receipt_path}")
+    return 0
+
+
 def _cmd_branch(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool) -> int:
     repo = JitRepo.open(repo_arg)
     if ns.name is None:
@@ -350,6 +418,7 @@ def _cmd_status(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
         print(f"Serve SHA   : {st.serve_digest}")
         print(f"Memory SHA  : {st.memory_digest}")
         print(f"Issuer Pub  : {st.issuer_public_key} ({st.ed25519_provider})")
+        print(f"SPLICE      : {st.splice_backend}")
     return 0
 
 
@@ -440,6 +509,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_query(ns, repo_arg, use_json)
         if cmd == "forget":
             return _cmd_forget(ns, repo_arg, use_json)
+        if cmd == "forget-batch":
+            return _cmd_forget_batch(ns, repo_arg, use_json)
         if cmd == "branch":
             return _cmd_branch(ns, repo_arg, use_json)
         if cmd == "checkout":

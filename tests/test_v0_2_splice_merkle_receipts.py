@@ -74,7 +74,7 @@ def _run_jit(args: List[str], *, cwd: Path) -> Tuple[int, str, str]:
 
 class TestV02SpliceMerkleReceipts(unittest.TestCase):
     def test_01_v2_receipt_single_cascade_and_no_cascade_splice_proofs(self) -> None:
-        self.assertEqual(jubilee_git.__version__, "0.2.0")
+        self.assertEqual(jubilee_git.__version__, "0.3.0")
         self.assertTrue(splice_radix_available())
 
         with tempfile.TemporaryDirectory(prefix="jit_v02_splice_") as tmp:

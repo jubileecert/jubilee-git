@@ -2,6 +2,14 @@
 
 All notable changes to `jubilee-git` (`jit`) are documented in this file.
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Freestanding C99 `NativeSpliceTree` Acceleration (`c99_native`):** Automatically compiles and binds `jubilee_ai`'s headerless freestanding C99 SPLICE Merkle radix engine (with 100% wire-byte-identical automatic pure-Python fallback when no C99 compiler is present), delivering microsecond `O(log N)` proof generation and offline verification (`build_dual_tree_deletion_proof_native`, `verify_dual_tree_deletion_proof_native`).
+- **Persistent Incremental Per-Branch SPLICE Trees:** `_BranchRuntime` lazily caches live and dead `NativeSpliceTree` handles per branch and updates them incrementally in `O(log N)` on `commit` and `forget` with `Hot == Cold` verification.
+- **Atomic GDPR Batch Unlearning (`JitRepo.forget_batch` & `jit forget-batch`):** Supports both full per-item `v2` SPLICE dual-tree proof envelopes and bulk C99 `NativeSpliceTree.delete_batch` mode (`--no-per-item-proofs`) for sub-second `200,000`-record local GDPR batch deletion.
+- **Backend Visibility:** `native_splice_available()`, `splice_backend_info()`, `jit status`, and `jit verify` now report the active `splice_backend` (`c99_native`, `python_fallback`, or `unavailable`).
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

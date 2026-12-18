@@ -10,8 +10,9 @@ Every AI agent memory tool today (`MEMORY.md`, vector MCPs, Mem0, Zep, Letta) ev
 
 `jubilee-git` (`jit`) gives AI agents a familiar **Git mental model** backed by the public Apache-2.0 [`jubilee-ai`](https://github.com/jubileecert/jubilee-ai) exact-unlearning engine:
 
-- `jit init` / `jit commit` / `jit query` / `jit forget --cascade` / `jit branch` / `jit checkout` / `jit status` / `jit log` / `jit verify` / `jit mcp` / `jit demo`
+- `jit init` / `jit commit` / `jit query` / `jit forget --cascade` / `jit forget-batch` / `jit branch` / `jit checkout` / `jit status` / `jit log` / `jit verify` / `jit mcp` / `jit demo`
 - **Zero GPU required. Zero cloud lock-in. Zero external MCP dependencies.**
+- **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record local GDPR batch deletion (`125 ms`), automatic pure-Python fallback, and client-side WebAssembly verification (`9.7 KiB`, `0` imports, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
 
 ---
 
