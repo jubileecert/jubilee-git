@@ -1,4 +1,4 @@
-"""Built-in 60-second showcase (`jit demo` / `examples/demo_60s.py`).
+"""Built-in 60-second showcase (`jbit demo` / `examples/demo_60s.py`; legacy alias `jit demo`).
 
 Demonstrates all 5 `jubilee-git` superpowers in < 5 seconds on pure CPU:
   1. Enrolls 50 enterprise/coding facts + 3 always-active zero-cue standing rules +
@@ -280,7 +280,7 @@ def run_demo(*, verbose: bool = True) -> Dict[str, Any]:
 
     if verbose:
         print("=" * 72)
-        print("jubilee-git (jit) -- 60-Second Showcase (Pure CPU, 100% Offline)")
+        print("jubilee-git (jbit) -- 60-Second Showcase (Pure CPU, 100% Offline)")
         print("=" * 72)
         print()
         print("[1/5] Enrolled 50 enterprise facts + 3 zero-cue standing rules")
@@ -292,7 +292,7 @@ def run_demo(*, verbose: bool = True) -> Dict[str, Any]:
         for r in q_res.active_rules:
             print(f"        - [P{r.priority}] {r.item_id}: {r.text}")
         print()
-        print("[3/5] Cascade Exact Unlearning (`jit forget secret_client_x --cascade`):")
+        print("[3/5] Cascade Exact Unlearning (`jbit forget secret_client_x --cascade`):")
         print(f"      Excised 4/4 tainted DAG nodes: {', '.join(forget_res.excised_ids)}")
         print(f"      Pre-serve digest : {forget_res.pre_serve_digest[:24]}...")
         print(f"      Post-serve digest: {forget_res.post_serve_digest[:24]}...")

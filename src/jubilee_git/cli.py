@@ -1,4 +1,4 @@
-"""Developer CLI for `jubilee-git` (`jit`) — Git for AI Agent Memory.
+"""Developer CLI for `jubilee-git` (`jbit`; legacy aliases: `jit`, `jubilee-git`) — Git for AI Agent Memory.
 
 Supports `--json` on every command, clean ASCII-safe terminal output across Windows/macOS/Linux,
 and zero `assert` statements (`python -O -B` safe).
@@ -28,7 +28,7 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--repo",
         default=argparse.SUPPRESS,
-        help="Path to .jit directory or workspace containing .jit (default: $JIT_DIR or ./.jit).",
+        help="Path to .jit directory or workspace containing .jit (default: $JBIT_DIR, $JIT_DIR, or ./.jit).",
     )
     common.add_argument(
         "--json",
@@ -38,14 +38,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="jit",
-        description="jubilee-git (jit) -- Git for AI Agent Memory powered by Apache-2.0 jubilee-ai.",
+        prog="jbit",
+        description="jubilee-git (jbit; legacy alias: jit) -- Git for AI Agent Memory powered by Apache-2.0 jubilee-ai.",
     )
     parser.add_argument("--version", action="version", version=f"jubilee-git {__version__}")
     parser.add_argument(
         "--repo",
         default=None,
-        help="Path to .jit directory or workspace containing .jit (default: $JIT_DIR or ./.jit).",
+        help="Path to .jit directory or workspace containing .jit (default: $JBIT_DIR, $JIT_DIR, or ./.jit).",
     )
     parser.add_argument(
         "--json",
@@ -56,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # 1. jit init
+    # 1. jbit init
     p_init = sub.add_parser("init", parents=[common], help="Initialize a new Two-World .jit repository.")
     p_init.add_argument(
         "--dir",
@@ -76,7 +76,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Succeed if repository is already initialized.",
     )
 
-    # 2. jit commit
+    # 2. jbit commit
     p_commit = sub.add_parser("commit", parents=[common], help="Commit an episodic fact or standing zero-cue rule.")
     p_commit.add_argument("-m", "--message", required=True, help="Fact or rule text to commit.")
     p_commit.add_argument("--id", dest="item_id", default=None, help="Explicit memory ID (auto-generated if omitted).")
@@ -103,7 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_commit.add_argument("--branch", default=None, help="Target branch (default: active HEAD).")
 
-    # 3. jit query
+    # 3. jbit query
     p_query = sub.add_parser("query", parents=[common], help="Query episodic facts and always-active standing rules.")
     p_query.add_argument("query_text", help="Query string (Unicode homoglyph & OOD protected).")
     p_query.add_argument("--top-k", type=int, default=5, help="Max episodic facts to return (default: 5).")
@@ -115,7 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_query.add_argument("--branch", default=None, help="Branch to query (default: active HEAD).")
 
-    # 4. jit forget
+    # 4. jbit forget
     p_forget = sub.add_parser(
         "forget",
         parents=[common],
@@ -143,7 +143,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Excise and tombstone across every branch in the repository.",
     )
 
-    # 4b. jit forget-batch
+    # 4b. jbit forget-batch
     p_fbatch = sub.add_parser(
         "forget-batch",
         parents=[common],
@@ -177,25 +177,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_fbatch.add_argument("--branch", default=None, help="Target branch (default: active HEAD).")
 
-    # 5. jit branch
+    # 5. jbit branch
     p_branch = sub.add_parser("branch", parents=[common], help="List branches or create a new isolated branch.")
     p_branch.add_argument("name", nargs="?", default=None, help="New branch name to create (omit to list).")
     p_branch.add_argument("--from", dest="from_branch", default=None, help="Source branch to fork from.")
 
-    # 6. jit checkout
+    # 6. jbit checkout
     p_checkout = sub.add_parser("checkout", parents=[common], help="Switch active HEAD branch.")
     p_checkout.add_argument("name", help="Existing branch name to check out.")
 
-    # 7. jit status
+    # 7. jbit status
     p_status = sub.add_parser("status", parents=[common], help="Show active branch, counts, and D_serve digest.")
     p_status.add_argument("--branch", default=None, help="Branch to inspect (default: active HEAD).")
 
-    # 8. jit log
+    # 8. jbit log
     p_log = sub.add_parser("log", parents=[common], help="Show hash-chained audit WAL history.")
     p_log.add_argument("-n", "--limit", type=int, default=20, help="Maximum entries to show (default: 20).")
     p_log.add_argument("--branch", default=None, help="Filter WAL events to a single branch.")
 
-    # 9. jit verify
+    # 9. jbit verify
     p_verify = sub.add_parser(
         "verify",
         parents=[common],
@@ -210,10 +210,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument("--branch", default=None, help="Branch to verify (default: active HEAD).")
 
-    # 10. jit mcp
+    # 10. jbit mcp
     sub.add_parser("mcp", parents=[common], help="Run pure-stdlib MCP JSON-RPC 2.0 server over stdio.")
 
-    # 11. jit demo
+    # 11. jbit demo
     sub.add_parser("demo", parents=[common], help="Run the built-in 60-second 5-superpower showcase.")
 
     return parser
@@ -493,7 +493,7 @@ def _cmd_verify(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point for the `jit` console script."""
+    """Entry point for the `jbit` (and aliases `jubilee-git`, `jit`) console scripts."""
     parser = _build_parser()
     ns = parser.parse_args(list(argv) if argv is not None else None)
     use_json = bool(getattr(ns, "json", False))

@@ -1,4 +1,4 @@
-# `jubilee-git` (`jit`) — Git for AI Agent Memory
+# `jubilee-git` (`jbit`) — Git for AI Agent Memory
 
 **Exact `Hot == Cold` (`DelSHA == 0`) unlearning, provenance-cascading forgets, `Sticky C*` anti-resurrection, always-on standing rules, and offline Ed25519 deletion receipts for AI agents — 100% local-first, pure-NumPy + stdlib, Apache-2.0.**
 
@@ -8,9 +8,9 @@ Every AI agent memory tool today (`MEMORY.md`, vector MCPs, Mem0, Zep, Letta) ev
 - **Standing rules silently drop out** — unless you bloat every prompt, zero-cue rules ("always cite item IDs", "never print keys") vanish when a query doesn't share keywords with them.
 - **There is no cryptographic proof of erasure** — just a mutable database row that might or might not be gone.
 
-`jubilee-git` (`jit`) gives AI agents a familiar **Git mental model** backed by the public Apache-2.0 [`jubilee-ai`](https://github.com/jubileecert/jubilee-ai) exact-unlearning engine:
+`jubilee-git` (`jbit`, with legacy aliases `jit` and `jubilee-git`) gives AI agents a familiar **Git mental model** backed by the public Apache-2.0 [`jubilee-ai`](https://github.com/jubileecert/jubilee-ai) exact-unlearning engine:
 
-- `jit init` / `jit commit` / `jit query` / `jit forget --cascade` / `jit forget-batch` / `jit branch` / `jit checkout` / `jit status` / `jit log` / `jit verify` / `jit mcp` / `jit demo`
+- `jbit init` / `jbit commit` / `jbit query` / `jbit forget --cascade` / `jbit forget-batch` / `jbit branch` / `jbit checkout` / `jbit status` / `jbit log` / `jbit verify` / `jbit mcp` / `jbit demo` *(legacy aliases `jit` and `jubilee-git` remain supported)*
 - **Zero GPU required. Zero cloud lock-in. Zero external MCP dependencies.**
 - **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record local GDPR batch deletion (`125 ms`), automatic pure-Python fallback, and client-side WebAssembly verification (`9.7 KiB`, `0` imports, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
 
@@ -22,30 +22,30 @@ Every AI agent memory tool today (`MEMORY.md`, vector MCPs, Mem0, Zep, Letta) ev
 pip install jubilee-git
 
 # Run the built-in 5-superpower showcase (< 1s on pure CPU, 100% offline):
-jit demo
+jbit demo
 ```
 
 Or try the Git workflow directly in any project:
 
 ```bash
-jit init
+jbit init
 
 # Commit a standing zero-cue rule (P-lane: returned unconditionally on every query)
-jit commit -m "Always cite memory item_id and source URI." --id rule_cite --rule --priority 1
+jbit commit -m "Always cite memory item_id and source URI." --id rule_cite --rule --priority 1
 
 # Commit episodic facts with provenance DAG links
-jit commit -m "Service svc-0042-alpha failover cluster is CLU-0042." --id fact_svc42 --source repo://ops/svc42.md
-jit commit -m "Client X API token is ORION-9941-XRAY." --id secret_x --source chat://session-9
-jit commit -m "Summary note referencing Client X token." --id summary_x --parent secret_x
+jbit commit -m "Service svc-0042-alpha failover cluster is CLU-0042." --id fact_svc42 --source repo://ops/svc42.md
+jbit commit -m "Client X API token is ORION-9941-XRAY." --id secret_x --source chat://session-9
+jbit commit -m "Summary note referencing Client X token." --id summary_x --parent secret_x
 
 # Query (protected by Unicode homoglyph/zero-width normalization + OOD abstention)
-jit query "failover cluster for svc-0042-alpha"
+jbit query "failover cluster for svc-0042-alpha"
 
 # Exact cascading forget -> excises secret_x AND summary_x, proves Hot == Cold, signs Ed25519 receipt
-jit forget secret_x --reason gdpr_offboarding --receipt ./deletion_receipt.json
+jbit forget secret_x --reason gdpr_offboarding --receipt ./deletion_receipt.json
 
 # Verify WAL hash chain, Hot == Cold across 10 random k! survivor orders, D_serve hygiene & Ed25519 receipt
-jit verify --receipt ./deletion_receipt.json --permutations 10
+jbit verify --receipt ./deletion_receipt.json --permutations 10
 ```
 
 Every CLI command supports `--json` for scripting and CI pipelines.
@@ -54,14 +54,14 @@ Every CLI command supports `--json` for scripting and CI pipelines.
 
 ## Honest Comparison
 
-| Capability | `jubilee-git` (`jit`) | `MEMORY.md` / Flat Files | Vector MCPs (Chroma/Qdrant/etc.) | Mem0 / Zep / Letta |
+| Capability | `jubilee-git` (`jbit`) | `MEMORY.md` / Flat Files | Vector MCPs (Chroma/Qdrant/etc.) | Mem0 / Zep / Letta |
 | :--- | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local-first, pure NumPy + stdlib (0 GPU, 0 server) | Local plain text | Local or hosted vector DB + embedder | Cloud SaaS or self-hosted DB/LLM stack |
 | **Exact unlearning (`Hot == Cold`, `DelSHA == 0`)** | **Yes** — exact BM25 & FP16 dense removal bit-identical across all `k!` orders | Manual text edit (no index) | No — HNSW/IVF tombstones & IDF stats drift until full reindex | Soft-delete / async graph updates; index/summary drift |
 | **Provenance DAG `--cascade` deletion** | **Yes** — transitive excision of derived notes & rules | No | No | Partial (graph edges vary by backend) |
 | **Anti-resurrection (`Sticky C*`)** | **Yes** — blocks same ID, new-ID duplicate normalized content, & tainted parents | No | No | No |
 | **Always-active zero-cue standing rules** | **Yes** — separate `P`-lane sorted canonically by `(priority, item_id)` | Only by pasting full file in every prompt | No — drops out when query lacks keyword/vector overlap | Prompt/block-managed (model-dependent) |
-| **Isolated Git-style branches** | **Yes** — `jit branch` / `jit checkout` with zero cross-bleed | Only via external Git commits | Collections/namespaces (manual) | Per-user/agent namespaces |
+| **Isolated Git-style branches** | **Yes** — `jbit branch` / `jbit checkout` with zero cross-bleed | Only via external Git commits | Collections/namespaces (manual) | Per-user/agent namespaces |
 | **Offline cryptographic deletion receipts** | **Yes** — RFC 8032 Ed25519 receipts + `O(log N)` SPLICE dual-tree Merkle proofs (`~1.1 KiB`) + optional zero-plaintext external witness | No | No | No |
 | **Built-in LLM auto-extraction / summarization** | No (explicit commits by agent/SDK/MCP) | No | No | **Yes** (Mem0/Zep/Letta excel at LLM-driven extraction & graph consolidation) |
 
@@ -93,9 +93,9 @@ Every CLI command supports `--json` for scripting and CI pipelines.
 
 ---
 
-## Drop-In MCP Server (`jit mcp`)
+## Drop-In MCP Server (`jbit mcp`)
 
-`jit mcp` runs a **pure-stdlib JSON-RPC 2.0 MCP stdio server** (zero `mcp` SDK version conflicts). It auto-initializes `.jit` inside `--repo` on first start.
+`jbit mcp` (legacy alias `jit mcp`) runs a **pure-stdlib JSON-RPC 2.0 MCP stdio server** (zero `mcp` SDK version conflicts). It auto-initializes `.jit` inside `--repo` on first start.
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -103,7 +103,7 @@ Every CLI command supports `--json` for scripting and CI pipelines.
 {
   "mcpServers": {
     "jubilee-git": {
-      "command": "jit",
+      "command": "jbit",
       "args": ["mcp", "--repo", "/path/to/your/agent-memory"]
     }
   }
@@ -113,14 +113,14 @@ Every CLI command supports `--json` for scripting and CI pipelines.
 ### Claude Code (`.mcp.json` or CLI)
 
 ```bash
-claude mcp add jubilee-git -- jit mcp --repo /path/to/your/project
+claude mcp add jubilee-git -- jbit mcp --repo /path/to/your/project
 ```
 
 ```json
 {
   "mcpServers": {
     "jubilee-git": {
-      "command": "jit",
+      "command": "jbit",
       "args": ["mcp", "--repo", "."]
     }
   }
@@ -133,7 +133,7 @@ claude mcp add jubilee-git -- jit mcp --repo /path/to/your/project
 {
   "mcpServers": {
     "jubilee-git": {
-      "command": "jit",
+      "command": "jbit",
       "args": ["mcp", "--repo", "${workspaceFolder}"]
     }
   }
@@ -146,7 +146,7 @@ claude mcp add jubilee-git -- jit mcp --repo /path/to/your/project
 {
   "mcpServers": {
     "jubilee-git": {
-      "command": "jit",
+      "command": "jbit",
       "args": ["mcp", "--repo", "/path/to/workspace"]
     }
   }
@@ -225,7 +225,7 @@ By default, `jubilee-git` is **100% offline** and makes **zero** outbound networ
 For regulated teams that need an independent third-party anti-rollback witness counter-signature (compatible with the Jubilee Cert Anchor v4 format), pass `--witness-url`:
 
 ```bash
-jit forget secret_client_x --cascade --witness-url https://jubileecert.com
+jbit forget secret_client_x --cascade --witness-url https://jubileecert.com
 ```
 
 Only cryptographic root commitment hashes (`repo_id`, `branch`, `receipt_id`, `commit_epoch`, `pre_serve_digest`, `post_serve_digest`, `receipt_sha256`, `issuer_public_key`, and excised count) are ever transmitted — **zero plaintext memory content, item IDs, or source URIs ever leave your machine**. Learn more at [jubileecert.com](https://jubileecert.com).

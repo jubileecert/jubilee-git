@@ -1,4 +1,4 @@
-"""jubilee-git (`jit`) — Git for AI Agent Memory powered by Apache-2.0 `jubilee-ai`."""
+"""jubilee-git (`jbit`, legacy alias `jit`) — Git for AI Agent Memory powered by Apache-2.0 `jubilee-ai`."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ from .repo import (
     verify_receipt_offline,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "ANCHOR_V4_SCHEMA",

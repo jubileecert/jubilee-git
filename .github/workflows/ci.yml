@@ -39,8 +39,10 @@ jobs:
 
       - name: Run built-in 60-second showcase
         run: |
+          jbit --version
+          jubilee-git --version
           jit --version
-          jit demo
+          jbit demo
 
   package-check:
     name: Build & Validate PEP 517 Wheel + Sdist
@@ -73,6 +75,7 @@ jobs:
           python -m venv "$SMOKE_TMP/venv"
           "$SMOKE_TMP/venv/bin/python" -m pip install --upgrade pip
           "$SMOKE_TMP/venv/bin/python" -m pip install dist/jubilee_git-*.whl
-          "$SMOKE_TMP/venv/bin/jit" --version
+          "$SMOKE_TMP/venv/bin/jbit" --version
           "$SMOKE_TMP/venv/bin/jubilee-git" --version
-          "$SMOKE_TMP/venv/bin/jit" demo
+          "$SMOKE_TMP/venv/bin/jit" --version
+          "$SMOKE_TMP/venv/bin/jbit" demo

@@ -1,9 +1,9 @@
-"""Standalone 60-second showcase for `jubilee-git` (`jit`).
+"""Standalone 60-second showcase for `jubilee-git` (`jbit`; legacy alias `jit`).
 
 Run directly:
     python examples/demo_60s.py
 or via the CLI:
-    jit demo
+    jbit demo
 """
 
 from __future__ import annotations

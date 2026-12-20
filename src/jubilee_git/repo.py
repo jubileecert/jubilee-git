@@ -501,7 +501,12 @@ class _BranchRuntime:
 def resolve_jit_dir(path: Optional[Union[str, Path]] = None, *, for_init: bool = False) -> Path:
     """Resolve a `.jit` repository directory cleanly across Windows, macOS, and Linux."""
     if path is None:
-        env_dir = os.environ.get("JIT_DIR") or os.environ.get("JIT_REPO")
+        env_dir = (
+            os.environ.get("JBIT_DIR")
+            or os.environ.get("JBIT_REPO")
+            or os.environ.get("JIT_DIR")
+            or os.environ.get("JIT_REPO")
+        )
         if env_dir:
             p = Path(env_dir).expanduser()
         else:

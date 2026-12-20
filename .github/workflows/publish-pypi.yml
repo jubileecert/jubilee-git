@@ -48,8 +48,9 @@ jobs:
           python -m venv "$SMOKE_TMP/venv"
           "$SMOKE_TMP/venv/bin/python" -m pip install --upgrade pip
           "$SMOKE_TMP/venv/bin/python" -m pip install dist/jubilee_git-*.whl
-          "$SMOKE_TMP/venv/bin/jit" --version
+          "$SMOKE_TMP/venv/bin/jbit" --version
           "$SMOKE_TMP/venv/bin/jubilee-git" --version
+          "$SMOKE_TMP/venv/bin/jit" --version
           "$SMOKE_TMP/venv/bin/python" -O -B -W error -m jubilee_git demo
 
       - name: Upload built distributions

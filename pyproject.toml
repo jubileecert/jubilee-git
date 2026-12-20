@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jubilee-git"
-version = "0.3.0"
+version = "0.3.1"
 description = "Git for AI Agent Memory — exact Hot==Cold unlearning, provenance-cascading forgets, Sticky C* anti-resurrection, standing zero-cue rules, and Ed25519 deletion receipts"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "Apache-2.0"
@@ -65,8 +65,9 @@ Documentation = "https://github.com/jubileecert/jubilee-git#readme"
 Issues = "https://github.com/jubileecert/jubilee-git/issues"
 
 [project.scripts]
-jit = "jubilee_git.cli:main"
+jbit = "jubilee_git.cli:main"
 jubilee-git = "jubilee_git.cli:main"
+jit = "jubilee_git.cli:main"
 
 [tool.setuptools]
 include-package-data = false

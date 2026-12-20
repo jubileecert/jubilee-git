@@ -71,7 +71,7 @@ def _run_jit(args: List[str], *, cwd: Path) -> Tuple[int, str, str]:
 
 class TestV03NativeSplice(unittest.TestCase):
     def test_01_c99_native_vs_python_byte_exact_wire_parity(self) -> None:
-        self.assertEqual(jubilee_git.__version__, "0.3.0")
+        self.assertEqual(jubilee_git.__version__, "0.3.1")
         if not native_splice_available():
             self.skipTest("C99 compiler (clang/gcc) not present on this host; pure-Python fallback active")
         info = splice_backend_info()
@@ -322,7 +322,7 @@ class TestV03NativeSplice(unittest.TestCase):
         self.assertGreaterEqual(t_helper.count, 200)
 
     def test_05_graceful_python_fallback_and_zero_asserts(self) -> None:
-        with mock.patch.object(jit_crypto._splice_radix, "load_native_splice_lib", return_value=None):
+        with mock.patch.object(jit_crypto._splice_radix, "load_native_splice_lib", return_value=None, create=True):
             self.assertFalse(native_splice_available())
             self.assertEqual(splice_backend_info()["backend"], "python_fallback")
             with tempfile.TemporaryDirectory(prefix="jit_v03_fb_") as tmp:

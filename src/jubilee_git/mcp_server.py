@@ -1,4 +1,4 @@
-"""Pure-stdlib Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for `jubilee-git`.
+"""Pure-stdlib Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for `jubilee-git` (`jbit mcp`; legacy alias `jit mcp`).
 
 Zero external MCP dependencies, zero version conflicts, zero `assert` statements (`python -O -B` safe).
 Supports both standard MCP newline-delimited JSON-RPC over stdio AND `Content-Length:` framing.
@@ -16,14 +16,14 @@ from .errors import JitError
 from .repo import JitRepo
 
 SERVER_NAME: str = "jubilee-git"
-SERVER_VERSION: str = "0.2.0"
+SERVER_VERSION: str = "0.3.1"
 DEFAULT_PROTOCOL_VERSION: str = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: frozenset[str] = frozenset(
     {"2024-11-05", "2025-03-26", "2025-06-18"}
 )
 
 MCP_INSTRUCTIONS: str = (
-    "Git for AI Agent Memory powered by jubilee-ai exact Hot==Cold unlearning. "
+    "Git for AI Agent Memory (jubilee-git / jbit CLI; legacy alias: jit) powered by jubilee-ai exact Hot==Cold unlearning. "
     "Use jit_query to retrieve relevant episodic facts alongside always-active zero-cue standing rules, "
     "jit_remember to commit facts with provenance DAG parents, jit_add_rule to add standing zero-cue rules, "
     "jit_forget for exact cascading excision with Sticky C* anti-resurrection and Ed25519 deletion receipts, "

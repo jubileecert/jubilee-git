@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to `jubilee-git` (`jit`) are documented in this file.
+All notable changes to `jubilee-git` (`jbit`; legacy alias `jit`) are documented in this file.
+
+## [0.3.1] - 2026-12-20
+
+### Changed
+- **Primary CLI Renamed from `jit` to `jbit`:** Avoids ambiguity with Just-In-Time compilation (`torch.jit` / `jax.jit` / `@triton.jit`). The primary console entrypoint is now `jbit` (`jbit init`, `jbit commit`, `jbit query`, `jbit forget`, `jbit forget-batch`, `jbit verify`, `jbit mcp`, `jbit demo`), with `prog="jbit"` and `$JBIT_DIR` / `$JBIT_REPO` environment support.
+- **100% Backwards-Compatible Legacy Aliases Preserved:** Both `jit` and `jubilee-git` console scripts remain installed in `[project.scripts]` pointing identically to `jubilee_git.cli:main`, `$JIT_DIR` / `$JIT_REPO` and `.jit/` repository layouts remain supported, and all existing MCP tool names (`jit_*`) and resource URIs (`jit://*`) remain unchanged so no existing agent scripts or configs break.
 
 ## [0.3.0] - 2026-12-18
 

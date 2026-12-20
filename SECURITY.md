@@ -1,7 +1,7 @@
 # Security Policy
 
 ## Scope of Guarantees
-`jubilee-git` (`jit`) provides mathematical exact unlearning (`Hot == Cold`, `DelSHA == 0`) over memory state stored inside a `.jit/` repository, permanent `Sticky C*` anti-resurrection guards, and offline-verifiable RFC 8032 Ed25519 deletion receipts.
+`jubilee-git` (`jbit`; legacy alias `jit`) provides mathematical exact unlearning (`Hot == Cold`, `DelSHA == 0`) over memory state stored inside a `.jit/` repository, permanent `Sticky C*` anti-resurrection guards, and offline-verifiable RFC 8032 Ed25519 deletion receipts.
 
 It does **not** alter pretrained weights of external LLM providers, and cryptographic software receipts do not constitute legal advice.
 
