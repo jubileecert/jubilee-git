@@ -42,9 +42,11 @@ from .crypto import (
     is_lower_hex,
     utc_now_iso,
 )
+from .embeddings import DEFAULT_EMBEDDING_DIM
 from .errors import JitBranchError, JitIntegrityError
 
 BRANCH_SCHEMA_VERSION: str = "jubilee.git.branch.v1"
+CONFIG_SCHEMA_VERSION: str = "jubilee.git.config.v1"
 TOMBSTONES_SCHEMA_VERSION: str = "jubilee.git.tombstones.v1"
 
 WAL_EVENT_TYPES: frozenset[str] = frozenset(
@@ -313,6 +315,10 @@ class JitPaths:
     @property
     def head_path(self) -> Path:
         return self.serve_dir / "HEAD"
+
+    @property
+    def config_path(self) -> Path:
+        return self.serve_dir / "config.json"
 
     @property
     def branches_dir(self) -> Path:
@@ -635,6 +641,55 @@ class TombstoneRegistry:
         return cls.from_dict(data)
 
 
+def read_repo_config(paths: JitPaths) -> Dict[str, Any]:
+    """Read repository serving configuration from `.jit/serve/config.json`.
+
+    Falls back cleanly to `DEFAULT_EMBEDDING_DIM` for legacy repositories created before v0.3.3
+    that do not yet have a `config.json` manifest.
+    """
+    cpath = paths.config_path
+    if not cpath.is_file():
+        return {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "embedding_dim": int(DEFAULT_EMBEDDING_DIM),
+        }
+    try:
+        data = loads_strict_json(cpath.read_bytes())
+    except Exception as exc:
+        raise JitIntegrityError(f"Corrupted repo config file {cpath}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise JitIntegrityError(f"Repo config file {cpath} must be a JSON object.")
+    if data.get("schema_version") != CONFIG_SCHEMA_VERSION:
+        raise JitIntegrityError(
+            f"Unsupported repo config schema_version in {cpath}: {data.get('schema_version')!r}"
+        )
+    allowed_keys = {"schema_version", "embedding_dim"}
+    if set(data.keys()) != allowed_keys:
+        raise JitIntegrityError(
+            f"Repo config hygiene violation in {cpath}: keys={sorted(data.keys())} != {sorted(allowed_keys)}"
+        )
+    dim = data.get("embedding_dim")
+    if type(dim) is not int or dim <= 0:
+        raise JitIntegrityError(
+            f"Invalid embedding_dim in repo config {cpath}: {dim!r}"
+        )
+    return data
+
+
+def write_repo_config(paths: JitPaths, *, embedding_dim: int) -> None:
+    """Atomically write repository serving configuration to `.jit/serve/config.json`."""
+    if isinstance(embedding_dim, bool):
+        raise ValueError(f"embedding_dim must be a positive integer (got {embedding_dim!r}).")
+    dim_i = int(embedding_dim)
+    if dim_i <= 0:
+        raise ValueError(f"embedding_dim must be > 0 (got {embedding_dim!r}).")
+    payload: Dict[str, Any] = {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "embedding_dim": dim_i,
+    }
+    atomic_write_json(paths.config_path, payload)
+
+
 def read_head(paths: JitPaths) -> str:
     """Read active branch name from `.jit/serve/HEAD`."""
     if not paths.head_path.is_file():
@@ -728,6 +783,7 @@ def write_branch_serve(
 
 __all__ = [
     "BRANCH_SCHEMA_VERSION",
+    "CONFIG_SCHEMA_VERSION",
     "JitPaths",
     "RepoFileLock",
     "TOMBSTONES_SCHEMA_VERSION",
@@ -741,10 +797,12 @@ __all__ = [
     "list_branches",
     "read_branch_serve",
     "read_head",
+    "read_repo_config",
     "read_wal_events",
     "validate_branch_name",
     "validate_item_id",
     "verify_wal_chain",
     "write_branch_serve",
     "write_head",
+    "write_repo_config",
 ]

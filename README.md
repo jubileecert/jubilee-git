@@ -12,7 +12,7 @@ Every AI agent memory tool today (`MEMORY.md`, vector MCPs, Mem0, Zep, Letta) ev
 
 - `jbit init` / `jbit commit` / `jbit query` / `jbit forget --cascade` / `jbit forget-batch` / `jbit branch` / `jbit checkout` / `jbit status` / `jbit log` / `jbit verify` / `jbit mcp` / `jbit demo` *(legacy aliases `jit` and `jubilee-git` remain supported)*
 - **Zero GPU required. Zero cloud lock-in. Zero external MCP dependencies.**
-- **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0+`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record raw C99 `NativeSpliceTree.delete_batch` radix excision (`~125 ms` on the raw Merkle tree; distinct from full JSON/WAL/BM25 `JitRepo.forget_batch()` persistence), automatic pure-Python fallback, and client-side WebAssembly verification (`9.7 KiB`, `0` imports, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
+- **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0+`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record raw C99 `NativeSpliceTree.delete_batch` radix excision (`~125 ms` on the raw Merkle tree; distinct from full JSON/WAL/BM25 `JitRepo.forget_batch()` persistence), automatic pure-Python fallback, and client-side WebAssembly verification (`9,992 bytes` / `9.76 KiB`, `0` imports, `0` floats, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
 
 ---
 
@@ -222,13 +222,13 @@ For optional neural dense embeddings (`BAAI/bge-m3`, etc.), install `pip install
 
 By default, `jubilee-git` is **100% offline** and makes **zero** outbound network calls.
 
-For regulated teams that need an independent third-party anti-rollback witness counter-signature (compatible with the Jubilee Cert Anchor v4 format), pass `--witness-url`:
+For regulated teams that run a self-hosted Anchor v4 anti-rollback witness service (compatible with the Jubilee Cert Anchor v4 JSON commitment format), pass your witness endpoint via `--witness-url`:
 
 ```bash
-jbit forget secret_client_x --cascade --witness-url https://jubileecert.com
+jbit forget secret_client_x --cascade --witness-url https://witness.example.com/api/v4/anchor
 ```
 
-Only cryptographic root commitment hashes (`repo_id`, `branch`, `receipt_id`, `commit_epoch`, `pre_serve_digest`, `post_serve_digest`, `receipt_sha256`, `issuer_public_key`, and excised count) are ever transmitted — **zero plaintext memory content, item IDs, or source URIs ever leave your machine**. Learn more at [jubileecert.com](https://jubileecert.com).
+Replace `https://witness.example.com/api/v4/anchor` with your own self-hosted Anchor v4 witness URL (or `http://127.0.0.1:<port>/api/v4/anchor` for local testing). Only cryptographic root commitment hashes (`repo_id`, `branch`, `receipt_id`, `commit_epoch`, `pre_serve_digest`, `post_serve_digest`, `receipt_sha256`, `issuer_public_key`, and excised count) are ever transmitted — **zero plaintext memory content, item IDs, or source URIs ever leave your machine**. Learn more at [jubileecert.com](https://jubileecert.com).
 
 ---
 
@@ -239,4 +239,4 @@ python -O -B -m unittest discover -s tests -v
 python -O -B -m jubilee_git demo
 ```
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)).

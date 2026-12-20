@@ -15,6 +15,7 @@ Zero `assert` statements (`python -O -B` safe).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import inspect
 import math
 import os
@@ -180,6 +181,7 @@ from .crypto import (
     compute_splice_live_root,
     derive_repo_id,
     generate_ed25519_keypair,
+    is_lower_hex,
     load_ed25519_keypair,
     load_ed25519_public_key,
     native_splice_available,
@@ -189,6 +191,7 @@ from .crypto import (
     splice_backend_info,
     splice_radix_available,
     utc_now_iso,
+    validate_reason,
     validate_witness_url,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
@@ -213,12 +216,14 @@ from .storage import (
     list_branches,
     read_branch_serve,
     read_head,
+    read_repo_config,
     read_wal_events,
     validate_branch_name,
     validate_item_id,
     verify_wal_chain,
     write_branch_serve,
     write_head,
+    write_repo_config,
 )
 
 SERVE_DIGEST_SCHEMA: str = "jubilee.git.serve_digest.v1"
@@ -633,6 +638,7 @@ class JitRepo:
         self._runtimes: Dict[str, _BranchRuntime] = {}
         self._pub32 = load_ed25519_public_key(self.paths.keys_dir)
         self.repo_id = derive_repo_id(self._pub32)
+        self._default_embedding_dim = int(read_repo_config(self.paths)["embedding_dim"])
 
     @property
     def root(self) -> Path:
@@ -641,6 +647,10 @@ class JitRepo:
     @property
     def issuer_public_key_hex(self) -> str:
         return self._pub32.hex()
+
+    @property
+    def default_embedding_dim(self) -> int:
+        return self._default_embedding_dim
 
     def _repo_lock(self) -> RepoFileLock:
         return RepoFileLock(self.paths.lock_path)
@@ -656,6 +666,8 @@ class JitRepo:
     ) -> "JitRepo":
         """Initialize a new Two-World `.jit/` repository on disk."""
         clean_branch = validate_branch_name(default_branch)
+        if isinstance(embedding_dim, bool):
+            raise ValueError(f"embedding_dim must be a positive integer (got {embedding_dim!r}).")
         dim_i = int(embedding_dim)
         if dim_i <= 0:
             raise ValueError(f"embedding_dim must be > 0 (got {embedding_dim!r}).")
@@ -682,10 +694,12 @@ class JitRepo:
             tombstones.ensure_branch(clean_branch)
             tombstones.save(paths.tombstones_path)
 
+            write_repo_config(paths, embedding_dim=dim_i)
+
             write_branch_serve(
                 paths,
                 branch=clean_branch,
-                embedding_dim=DEFAULT_EMBEDDING_DIM,
+                embedding_dim=dim_i,
                 facts=(),
                 rules=(),
             )
@@ -699,7 +713,7 @@ class JitRepo:
                 parent_ids=(),
                 source_uri="jit://init",
                 content_sha256="",
-                metadata={"from_branch": None, "embedding_dim": DEFAULT_EMBEDDING_DIM},
+                metadata={"from_branch": None, "embedding_dim": dim_i},
             )
             return cls(jit_dir)
 
@@ -819,15 +833,16 @@ class JitRepo:
         return rt
 
     def _reconcile_empty_dense_dim_locked(self, rt: _BranchRuntime) -> None:
-        """Reset branch embedding_dim to DEFAULT_EMBEDDING_DIM once zero dense vectors remain.
+        """Reset branch embedding_dim to the repo's configured default once zero dense vectors remain.
 
-        Ensures no deleted vector's dimension persists in `branches/*.json` or `dense.dim`,
+        Ensures no deleted transient vector's dimension persists in `branches/*.json` or `dense.dim`,
         preserving exact byte-identical `Hot == Cold` (`DelSHA == 0`) parity with fresh cold state.
         """
-        if len(rt.memory.dense.vectors) == 0 and rt.embedding_dim != DEFAULT_EMBEDDING_DIM:
-            rt.embedding_dim = DEFAULT_EMBEDDING_DIM
+        default_dim = self._default_embedding_dim
+        if len(rt.memory.dense.vectors) == 0 and rt.embedding_dim != default_dim:
+            rt.embedding_dim = default_dim
             new_mem = TwoWorldHybridMemory(
-                dim_e=DEFAULT_EMBEDDING_DIM,
+                dim_e=default_dim,
                 cstar=rt.cstar,
                 bm25_ood_threshold=0.0,
                 dense_ood_threshold=0.50,
@@ -849,7 +864,7 @@ class JitRepo:
 
     def _persist_runtime_locked(self, rt: _BranchRuntime) -> None:
         has_dense = len(rt.memory.dense.vectors) > 0
-        persisted_dim = rt.embedding_dim if has_dense else DEFAULT_EMBEDDING_DIM
+        persisted_dim = rt.embedding_dim if has_dense else self._default_embedding_dim
         write_branch_serve(
             self.paths,
             branch=rt.branch,
@@ -875,16 +890,17 @@ class JitRepo:
         return rt.live_splice_tree, rt.dead_splice_tree
 
     def load_branch_memory(self, branch: Optional[str] = None) -> TwoWorldHybridMemory:
-        """Load a pure `TwoWorldHybridMemory` strictly from `.jit/serve/branches/<branch>.json`.
+        """Load a pure `TwoWorldHybridMemory` strictly from `.jit/serve/` (ZERO `.jit/audit/` reads).
 
         Touches ZERO files in `.jit/audit/`, enforcing strict `D_audit ->> D_serve` separation.
         """
         with self._lock:
             br = self._resolve_branch_locked(branch)
             data = read_branch_serve(self.paths, br)
+            default_dim = int(read_repo_config(self.paths)["embedding_dim"])
             facts_list = data["facts"]
             has_dense = any(f.get("embedding_f64_b64") is not None for f in facts_list)
-            dim_e = int(data["embedding_dim"]) if has_dense else DEFAULT_EMBEDDING_DIM
+            dim_e = int(data["embedding_dim"]) if has_dense else default_dim
             return _build_cold_memory_from_facts(facts_list, embedding_dim=dim_e)
 
     def commit(
@@ -983,120 +999,126 @@ class JitRepo:
                 )
 
             # 5) Route to P-lane standing rules or N-lane TwoWorldHybridMemory
-            if is_rule:
-                admitted, reason = rt.cstar.enroll(sid, role_key=f"rule_role:{sid}")
-                if not admitted:
-                    raise JitStickyBlockedError(
-                        f"Sticky C* rejected rule {sid!r}: {reason}.",
-                        reason=reason,
-                        item_id=sid,
-                        blocked_by=sid,
-                    )
-                rt.rules[sid] = {
-                    "item_id": sid,
-                    "text": text,
-                    "priority": int(priority),
-                    "source": source,
-                    "parents": parent_list,
-                }
-            else:
-                emb_arr: Optional[np.ndarray] = None
-                emb_b64: Optional[str] = None
-                if embedding is not None:
-                    emb_b64 = encode_embedding_f64_b64(embedding)
-                    arr_dim = int(np.asarray(embedding).reshape(-1).size)
-                    if len(rt.memory.dense.vectors) == 0 and arr_dim != rt.embedding_dim:
-                        # Adopt caller's embedding dimension cleanly before any dense vectors are stored
-                        rt.embedding_dim = arr_dim
-                        new_mem = TwoWorldHybridMemory(
-                            dim_e=arr_dim,
-                            cstar=rt.cstar,
-                            bm25_ood_threshold=0.0,
-                            dense_ood_threshold=0.50,
-                        )
-                        # Re-hydrate existing BM25-only facts into the resized hybrid memory
-                        for existing_sid in sorted(rt.facts_meta.keys()):
-                            existing_txt = rt.facts_meta[existing_sid]["text"]
-                            ok_re = new_mem.enroll_fact(
-                                existing_sid,
-                                existing_txt,
-                                embedding=None,
-                                answer=existing_txt,
-                                check_cstar=False,
-                            )
-                            if not ok_re:
-                                raise JitIntegrityError(
-                                    f"Failed to re-attach BM25 fact {existing_sid!r} after dim resize."
-                                )
-                        rt.memory = new_mem
-                    elif arr_dim != rt.embedding_dim:
-                        raise ValueError(
-                            f"Embedding dim mismatch on branch {br!r}: expected {rt.embedding_dim}, got {arr_dim}."
-                        )
-                    emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
-                elif use_char_ngram_fallback:
-                    vec = char_ngram_embedding(text, dim=rt.embedding_dim)
-                    emb_b64 = encode_embedding_f64_b64(vec)
-                    emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
-
-                admitted = rt.memory.enroll_fact(sid, text, embedding=emb_arr, answer=text)
-                if not admitted:
-                    raise JitStickyBlockedError(
-                        f"Sticky C* rejected fact {sid!r} on branch {br!r}.",
-                        reason="REJECT_CSTAR_ADMISSION",
-                        item_id=sid,
-                        blocked_by=sid,
-                    )
-                rt.facts_meta[sid] = {
-                    "item_id": sid,
-                    "text": text,
-                    "source": source,
-                    "parents": parent_list,
-                    "embedding_f64_b64": emb_b64,
-                }
-
-            # Incrementally keep cached C99 NativeSpliceTree synchronized in O(log N)
-            if rt.live_splice_tree is not None:
+            #    Evict cached runtime on ANY mutation or persistence error so failed writes
+            #    NEVER leave ghost in-memory RAM state behind.
+            try:
                 if is_rule:
-                    item_commit = compute_splice_item_commitment(
-                        kind="rule",
-                        item_id=sid,
-                        text=text,
-                        priority=int(priority),
-                        source=source,
-                    )
+                    admitted, reason = rt.cstar.enroll(sid, role_key=f"rule_role:{sid}")
+                    if not admitted:
+                        raise JitStickyBlockedError(
+                            f"Sticky C* rejected rule {sid!r}: {reason}.",
+                            reason=reason,
+                            item_id=sid,
+                            blocked_by=sid,
+                        )
+                    rt.rules[sid] = {
+                        "item_id": sid,
+                        "text": text,
+                        "priority": int(priority),
+                        "source": source,
+                        "parents": parent_list,
+                    }
                 else:
-                    item_commit = compute_splice_item_commitment(
-                        kind="fact",
-                        item_id=sid,
-                        text=text,
-                        source=source,
-                        embedding_f64_b64=rt.facts_meta[sid]["embedding_f64_b64"],
-                    )
-                try:
-                    rt.live_splice_tree.insert_one(_splice_item_key_bytes(sid), item_commit)
-                except Exception:
-                    rt.live_splice_tree = None
+                    emb_arr: Optional[np.ndarray] = None
+                    emb_b64: Optional[str] = None
+                    if embedding is not None:
+                        emb_b64 = encode_embedding_f64_b64(embedding)
+                        arr_dim = int(np.asarray(embedding).reshape(-1).size)
+                        if len(rt.memory.dense.vectors) == 0 and arr_dim != rt.embedding_dim:
+                            # Adopt caller's embedding dimension cleanly before any dense vectors are stored
+                            rt.embedding_dim = arr_dim
+                            new_mem = TwoWorldHybridMemory(
+                                dim_e=arr_dim,
+                                cstar=rt.cstar,
+                                bm25_ood_threshold=0.0,
+                                dense_ood_threshold=0.50,
+                            )
+                            # Re-hydrate existing BM25-only facts into the resized hybrid memory
+                            for existing_sid in sorted(rt.facts_meta.keys()):
+                                existing_txt = rt.facts_meta[existing_sid]["text"]
+                                ok_re = new_mem.enroll_fact(
+                                    existing_sid,
+                                    existing_txt,
+                                    embedding=None,
+                                    answer=existing_txt,
+                                    check_cstar=False,
+                                )
+                                if not ok_re:
+                                    raise JitIntegrityError(
+                                        f"Failed to re-attach BM25 fact {existing_sid!r} after dim resize."
+                                    )
+                            rt.memory = new_mem
+                        elif arr_dim != rt.embedding_dim:
+                            raise ValueError(
+                                f"Embedding dim mismatch on branch {br!r}: expected {rt.embedding_dim}, got {arr_dim}."
+                            )
+                        emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
+                    elif use_char_ngram_fallback:
+                        vec = char_ngram_embedding(text, dim=rt.embedding_dim)
+                        emb_b64 = encode_embedding_f64_b64(vec)
+                        emb_arr = decode_embedding_f64_b64(emb_b64, rt.embedding_dim)
 
-            self._persist_runtime_locked(rt)
-            serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+                    admitted = rt.memory.enroll_fact(sid, text, embedding=emb_arr, answer=text)
+                    if not admitted:
+                        raise JitStickyBlockedError(
+                            f"Sticky C* rejected fact {sid!r} on branch {br!r}.",
+                            reason="REJECT_CSTAR_ADMISSION",
+                            item_id=sid,
+                            blocked_by=sid,
+                        )
+                    rt.facts_meta[sid] = {
+                        "item_id": sid,
+                        "text": text,
+                        "source": source,
+                        "parents": parent_list,
+                        "embedding_f64_b64": emb_b64,
+                    }
 
-            wal_ev = append_wal_event(
-                self.paths.wal_path,
-                event_type="RULE_ADD" if is_rule else "COMMIT",
-                branch=br,
-                item_id=sid,
-                parent_ids=parent_list,
-                source_uri=source,
-                content_sha256=c_hash,
-                metadata={
-                    "is_rule": is_rule,
-                    "priority": int(priority) if is_rule else None,
-                    "has_embedding": (not is_rule) and (rt.facts_meta[sid]["embedding_f64_b64"] is not None),
-                    "serve_digest": serve_digest,
-                    "memory_digest": mem_digest,
-                },
-            )
+                # Incrementally keep cached C99 NativeSpliceTree synchronized in O(log N)
+                if rt.live_splice_tree is not None:
+                    if is_rule:
+                        item_commit = compute_splice_item_commitment(
+                            kind="rule",
+                            item_id=sid,
+                            text=text,
+                            priority=int(priority),
+                            source=source,
+                        )
+                    else:
+                        item_commit = compute_splice_item_commitment(
+                            kind="fact",
+                            item_id=sid,
+                            text=text,
+                            source=source,
+                            embedding_f64_b64=rt.facts_meta[sid]["embedding_f64_b64"],
+                        )
+                    try:
+                        rt.live_splice_tree.insert_one(_splice_item_key_bytes(sid), item_commit)
+                    except Exception:
+                        rt.live_splice_tree = None
+
+                self._persist_runtime_locked(rt)
+                serve_digest, mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+
+                wal_ev = append_wal_event(
+                    self.paths.wal_path,
+                    event_type="RULE_ADD" if is_rule else "COMMIT",
+                    branch=br,
+                    item_id=sid,
+                    parent_ids=parent_list,
+                    source_uri=source,
+                    content_sha256=c_hash,
+                    metadata={
+                        "is_rule": is_rule,
+                        "priority": int(priority) if is_rule else None,
+                        "has_embedding": (not is_rule) and (rt.facts_meta[sid]["embedding_f64_b64"] is not None),
+                        "serve_digest": serve_digest,
+                        "memory_digest": mem_digest,
+                    },
+                )
+            except Exception:
+                self._runtimes.pop(br, None)
+                raise
 
             return CommitResult(
                 item_id=sid,
@@ -1268,6 +1290,7 @@ class JitRepo:
         witness_url: Optional[str],
         verify_cold: bool = True,
     ) -> ForgetResult:
+        clean_reason = validate_reason(reason)
         if witness_url is not None:
             validate_witness_url(witness_url)
 
@@ -1312,182 +1335,187 @@ class JitRepo:
                 role_k = rt.cstar.skill_roles.get(eid, f"rule_role:{eid}")
                 excised_details.append((eid, compute_content_sha256(txt), role_k))
 
-        # Atomically excise from live TwoWorldHybridMemory / C* / rules
-        for eid in excised_ids:
-            if eid in rt.facts_meta:
-                rt.memory.hot_excise(eid, update_cstar=True)
-                rt.facts_meta.pop(eid, None)
-            if eid in rt.rules:
-                rt.cstar.excise(eid)
-                rt.rules.pop(eid, None)
+        # Evict cached in-memory runtime on ANY mutation or persistence error so failed writes
+        # NEVER leave ghost RAM state behind.
+        try:
+            # Atomically excise from live TwoWorldHybridMemory / C* / rules
+            for eid in excised_ids:
+                if eid in rt.facts_meta:
+                    rt.memory.hot_excise(eid, update_cstar=True)
+                    rt.facts_meta.pop(eid, None)
+                if eid in rt.rules:
+                    rt.cstar.excise(eid)
+                    rt.rules.pop(eid, None)
 
-        # Strip excised IDs from any surviving item's parents list (zero D_serve tombstone leakage under --no-cascade)
-        for meta in rt.facts_meta.values():
-            if meta["parents"]:
-                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
-        for meta in rt.rules.values():
-            if meta["parents"]:
-                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+            # Strip excised IDs from any surviving item's parents list (zero D_serve tombstone leakage under --no-cascade)
+            for meta in rt.facts_meta.values():
+                if meta["parents"]:
+                    meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+            for meta in rt.rules.values():
+                if meta["parents"]:
+                    meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
 
-        # Reset embedding_dim canonically to DEFAULT_EMBEDDING_DIM when zero dense vectors remain
-        self._reconcile_empty_dense_dim_locked(rt)
+            # Reset embedding_dim canonically to configured default when zero dense vectors remain
+            self._reconcile_empty_dense_dim_locked(rt)
 
-        post_serve_digest, post_memory_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+            post_serve_digest, post_memory_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
 
-        # Immediate Hot == Cold self-check against fresh reversed-order cold survivor rebuild BEFORE disk writes!
-        if verify_cold:
-            surviving_facts_rev = [rt.facts_meta[k] for k in reversed(sorted(rt.facts_meta.keys()))]
-            cold_dim = rt.embedding_dim if len(rt.memory.dense.vectors) > 0 else DEFAULT_EMBEDDING_DIM
-            cold_mem = _build_cold_memory_from_facts(surviving_facts_rev, embedding_dim=cold_dim)
-            cold_serve_digest, cold_memory_digest = _compute_branch_serve_digest(cold_mem, rt.facts_meta, rt.rules)
-            if cold_memory_digest != post_memory_digest or cold_serve_digest != post_serve_digest:
-                self._runtimes.pop(br, None)
-                raise JitIntegrityError(
-                    f"Hot == Cold self-check FAILED after forgetting {sid!r} on branch {br!r}: "
-                    f"hot_mem={post_memory_digest} vs cold_mem={cold_memory_digest}"
-                )
-
-        receipt_id = f"rcpt_{utc_now_iso().replace(':', '').replace('-', '').replace('.', '')}_{secrets.token_hex(4)}"
-        issued_at_utc = utc_now_iso()
-
-        # Permanently lock Sticky C* tombstones (item_ids + normalized content_sha256 + roles)
-        for eid, c_hash, role_k in excised_details:
-            tombstones.add_tombstone(
-                br,
-                item_id=eid,
-                content_hash=c_hash,
-                role_key=role_k,
-                reason=reason,
-                receipt_id=receipt_id,
-                excised_at_utc=issued_at_utc,
-            )
-
-        # Persist D_audit tombstones and D_serve branch atomically
-        tombstones.save(self.paths.tombstones_path)
-        self._persist_runtime_locked(rt)
-
-        excised_hashes = sorted(set(c_hash for _, c_hash, _ in excised_details))
-
-        wal_forget = append_wal_event(
-            self.paths.wal_path,
-            event_type="FORGET",
-            branch=br,
-            item_id=sid,
-            parent_ids=cascade_descendants,
-            source_uri="",
-            content_sha256=excised_hashes[0] if excised_hashes else "",
-            metadata={
-                "cascade": bool(cascade),
-                "excised_ids": excised_ids,
-                "cascade_descendants": cascade_descendants,
-                "excised_content_sha256": excised_hashes,
-                "reason": str(reason),
-                "pre_serve_digest": pre_serve_digest,
-                "post_serve_digest": post_serve_digest,
-                "pre_memory_digest": pre_memory_digest,
-                "post_memory_digest": post_memory_digest,
-                "hot_eq_cold_verified": bool(verify_cold),
-            },
-        )
-
-        seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
-        splice_block: Optional[Dict[str, Any]] = None
-        if use_splice:
-            try:
-                splice_block = build_splice_merkle_proof_block(
-                    seed32,
-                    pub32,
-                    repo_id=self.repo_id,
-                    branch=br,
-                    wal_seq=int(wal_forget["seq"]),
-                    pre_live_commitments=pre_splice_live,
-                    pre_dead_ids=pre_splice_dead,
-                    excised_ids=excised_ids,
-                    live_native_tree=live_nt,
-                    dead_native_tree=dead_nt,
-                )
-            except Exception:
-                rt.live_splice_tree = None
-                rt.dead_splice_tree = None
-                raise
-            if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 2048:
-                post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
-                cold_splice_live_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
-                if cold_splice_live_root != splice_block["post_live_root"]:
-                    rt.live_splice_tree = None
-                    rt.dead_splice_tree = None
+            # Immediate Hot == Cold self-check against fresh reversed-order cold survivor rebuild BEFORE disk writes!
+            if verify_cold:
+                surviving_facts_rev = [rt.facts_meta[k] for k in reversed(sorted(rt.facts_meta.keys()))]
+                cold_dim = rt.embedding_dim if len(rt.memory.dense.vectors) > 0 else self._default_embedding_dim
+                cold_mem = _build_cold_memory_from_facts(surviving_facts_rev, embedding_dim=cold_dim)
+                cold_serve_digest, cold_memory_digest = _compute_branch_serve_digest(cold_mem, rt.facts_meta, rt.rules)
+                if cold_memory_digest != post_memory_digest or cold_serve_digest != post_serve_digest:
                     raise JitIntegrityError(
-                        f"SPLICE Hot == Cold live root mismatch after forgetting {sid!r} on branch {br!r}."
+                        f"Hot == Cold self-check FAILED after forgetting {sid!r} on branch {br!r}: "
+                        f"hot_mem={post_memory_digest} vs cold_mem={cold_memory_digest}"
                     )
 
-        receipt = sign_deletion_receipt(
-            seed32,
-            pub32,
-            receipt_id=receipt_id,
-            repo_id=self.repo_id,
-            branch=br,
-            root_item_id=sid,
-            excised_ids=excised_ids,
-            cascade=bool(cascade),
-            cascade_descendants=cascade_descendants,
-            excised_content_sha256=excised_hashes,
-            reason=str(reason),
-            issued_at_utc=issued_at_utc,
-            pre_serve_digest=pre_serve_digest,
-            post_serve_digest=post_serve_digest,
-            pre_memory_digest=pre_memory_digest,
-            post_memory_digest=post_memory_digest,
-            surviving_fact_count=len(rt.facts_meta),
-            surviving_rule_count=len(rt.rules),
-            hot_eq_cold_verified=bool(verify_cold),
-            del_sha_zero=bool(verify_cold),
-            sticky_cstar_locked=True,
-            wal_seq=int(wal_forget["seq"]),
-            wal_tip_hash=str(wal_forget["event_hash"]),
-            splice_merkle_proof=splice_block,
-        )
+            receipt_id = f"rcpt_{utc_now_iso().replace(':', '').replace('-', '').replace('.', '')}_{secrets.token_hex(4)}"
+            issued_at_utc = utc_now_iso()
 
-        ok_self, errs_self = verify_deletion_receipt(
-            receipt,
-            expected_public_key=self.issuer_public_key_hex,
-            require_hot_eq_cold=bool(verify_cold),
-        )
-        if not ok_self:
-            raise JitIntegrityError(f"Self-verification of newly signed receipt failed: {errs_self}")
+            # Permanently lock Sticky C* tombstones (item_ids + normalized content_sha256 + roles)
+            for eid, c_hash, role_k in excised_details:
+                tombstones.add_tombstone(
+                    br,
+                    item_id=eid,
+                    content_hash=c_hash,
+                    role_key=role_k,
+                    reason=clean_reason,
+                    receipt_id=receipt_id,
+                    excised_at_utc=issued_at_utc,
+                )
 
-        archived_path = self.paths.receipt_path(receipt_id)
-        atomic_write_json(archived_path, receipt)
+            # Persist D_audit tombstones and D_serve branch atomically
+            tombstones.save(self.paths.tombstones_path)
+            self._persist_runtime_locked(rt)
 
-        exported_path_str: Optional[str] = None
-        if receipt_path is not None:
-            exp_p = Path(receipt_path).expanduser().resolve()
-            atomic_write_json(exp_p, receipt)
-            exported_path_str = str(exp_p)
+            excised_hashes = sorted(set(c_hash for _, c_hash, _ in excised_details))
 
-        receipt_sha = sha256_bytes(canonical_json_bytes(receipt))
-        append_wal_event(
-            self.paths.wal_path,
-            event_type="RECEIPT_ISSUED",
-            branch=br,
-            item_id=receipt_id,
-            parent_ids=excised_ids,
-            source_uri=str(archived_path),
-            content_sha256=receipt_sha,
-            metadata={
-                "root_item_id": sid,
-                "for_wal_seq": int(wal_forget["seq"]),
-                "post_serve_digest": post_serve_digest,
-                "witness_requested": witness_url is not None,
-            },
-        )
+            wal_forget = append_wal_event(
+                self.paths.wal_path,
+                event_type="FORGET",
+                branch=br,
+                item_id=sid,
+                parent_ids=cascade_descendants,
+                source_uri="",
+                content_sha256=excised_hashes[0] if excised_hashes else "",
+                metadata={
+                    "cascade": bool(cascade),
+                    "excised_ids": excised_ids,
+                    "cascade_descendants": cascade_descendants,
+                    "excised_content_sha256": excised_hashes,
+                    "reason": clean_reason,
+                    "pre_serve_digest": pre_serve_digest,
+                    "post_serve_digest": post_serve_digest,
+                    "pre_memory_digest": pre_memory_digest,
+                    "post_memory_digest": post_memory_digest,
+                    "hot_eq_cold_verified": bool(verify_cold),
+                },
+            )
 
-        # Optional zero-plaintext external witness counter-signature (NEVER called offline!)
-        if witness_url is not None:
-            witness_envelope = request_external_witness(witness_url, receipt)
-            receipt["external_witness"] = witness_envelope
+            seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
+            splice_block: Optional[Dict[str, Any]] = None
+            if use_splice:
+                try:
+                    splice_block = build_splice_merkle_proof_block(
+                        seed32,
+                        pub32,
+                        repo_id=self.repo_id,
+                        branch=br,
+                        wal_seq=int(wal_forget["seq"]),
+                        pre_live_commitments=pre_splice_live,
+                        pre_dead_ids=pre_splice_dead,
+                        excised_ids=excised_ids,
+                        live_native_tree=live_nt,
+                        dead_native_tree=dead_nt,
+                    )
+                except Exception:
+                    rt.live_splice_tree = None
+                    rt.dead_splice_tree = None
+                    raise
+                if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 2048:
+                    post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
+                    cold_splice_live_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
+                    if cold_splice_live_root != splice_block["post_live_root"]:
+                        rt.live_splice_tree = None
+                        rt.dead_splice_tree = None
+                        raise JitIntegrityError(
+                            f"SPLICE Hot == Cold live root mismatch after forgetting {sid!r} on branch {br!r}."
+                        )
+
+            receipt = sign_deletion_receipt(
+                seed32,
+                pub32,
+                receipt_id=receipt_id,
+                repo_id=self.repo_id,
+                branch=br,
+                root_item_id=sid,
+                excised_ids=excised_ids,
+                cascade=bool(cascade),
+                cascade_descendants=cascade_descendants,
+                excised_content_sha256=excised_hashes,
+                reason=clean_reason,
+                issued_at_utc=issued_at_utc,
+                pre_serve_digest=pre_serve_digest,
+                post_serve_digest=post_serve_digest,
+                pre_memory_digest=pre_memory_digest,
+                post_memory_digest=post_memory_digest,
+                surviving_fact_count=len(rt.facts_meta),
+                surviving_rule_count=len(rt.rules),
+                hot_eq_cold_verified=bool(verify_cold),
+                del_sha_zero=bool(verify_cold),
+                sticky_cstar_locked=True,
+                wal_seq=int(wal_forget["seq"]),
+                wal_tip_hash=str(wal_forget["event_hash"]),
+                splice_merkle_proof=splice_block,
+            )
+
+            ok_self, errs_self = verify_deletion_receipt(
+                receipt,
+                expected_public_key=self.issuer_public_key_hex,
+                require_hot_eq_cold=bool(verify_cold),
+            )
+            if not ok_self:
+                raise JitIntegrityError(f"Self-verification of newly signed receipt failed: {errs_self}")
+
+            archived_path = self.paths.receipt_path(receipt_id)
             atomic_write_json(archived_path, receipt)
-            if exported_path_str is not None:
-                atomic_write_json(Path(exported_path_str), receipt)
+
+            exported_path_str: Optional[str] = None
+            if receipt_path is not None:
+                exp_p = Path(receipt_path).expanduser().resolve()
+                atomic_write_json(exp_p, receipt)
+                exported_path_str = str(exp_p)
+
+            receipt_sha = sha256_bytes(canonical_json_bytes(receipt))
+            append_wal_event(
+                self.paths.wal_path,
+                event_type="RECEIPT_ISSUED",
+                branch=br,
+                item_id=receipt_id,
+                parent_ids=excised_ids,
+                source_uri=str(archived_path),
+                content_sha256=receipt_sha,
+                metadata={
+                    "root_item_id": sid,
+                    "for_wal_seq": int(wal_forget["seq"]),
+                    "post_serve_digest": post_serve_digest,
+                    "witness_requested": witness_url is not None,
+                },
+            )
+
+            # Optional zero-plaintext external witness counter-signature (NEVER called offline!)
+            if witness_url is not None:
+                witness_envelope = request_external_witness(witness_url, receipt)
+                receipt["external_witness"] = witness_envelope
+                atomic_write_json(archived_path, receipt)
+                if exported_path_str is not None:
+                    atomic_write_json(Path(exported_path_str), receipt)
+        except Exception:
+            self._runtimes.pop(br, None)
+            raise
 
         return ForgetResult(
             branch=br,
@@ -1519,6 +1547,7 @@ class JitRepo:
         generate_per_item_proofs: bool,
         verify_cold: bool,
     ) -> ForgetResult:
+        clean_reason = validate_reason(reason)
         if witness_url is not None:
             validate_witness_url(witness_url)
 
@@ -1574,207 +1603,212 @@ class JitRepo:
                 role_k = rt.cstar.skill_roles.get(eid, f"rule_role:{eid}")
                 excised_details.append((eid, compute_content_sha256(txt), role_k))
 
-        for eid in excised_ids:
-            if eid in rt.facts_meta:
-                rt.memory.hot_excise(eid, update_cstar=True)
-                rt.facts_meta.pop(eid, None)
-            if eid in rt.rules:
-                rt.cstar.excise(eid)
-                rt.rules.pop(eid, None)
+        # Evict cached in-memory runtime on ANY mutation or persistence error so failed writes
+        # NEVER leave ghost RAM state behind.
+        try:
+            for eid in excised_ids:
+                if eid in rt.facts_meta:
+                    rt.memory.hot_excise(eid, update_cstar=True)
+                    rt.facts_meta.pop(eid, None)
+                if eid in rt.rules:
+                    rt.cstar.excise(eid)
+                    rt.rules.pop(eid, None)
 
-        for meta in rt.facts_meta.values():
-            if meta["parents"]:
-                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
-        for meta in rt.rules.values():
-            if meta["parents"]:
-                meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+            for meta in rt.facts_meta.values():
+                if meta["parents"]:
+                    meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
+            for meta in rt.rules.values():
+                if meta["parents"]:
+                    meta["parents"] = [p for p in meta["parents"] if p not in excised_set]
 
-        # Reset embedding_dim canonically to DEFAULT_EMBEDDING_DIM when zero dense vectors remain
-        self._reconcile_empty_dense_dim_locked(rt)
+            # Reset embedding_dim canonically to configured default when zero dense vectors remain
+            self._reconcile_empty_dense_dim_locked(rt)
 
-        post_serve_digest, post_memory_digest = _compute_branch_serve_digest(
-            rt.memory, rt.facts_meta, rt.rules
-        )
-
-        if verify_cold:
-            surviving_facts_rev = [rt.facts_meta[k] for k in reversed(sorted(rt.facts_meta.keys()))]
-            cold_dim = rt.embedding_dim if len(rt.memory.dense.vectors) > 0 else DEFAULT_EMBEDDING_DIM
-            cold_mem = _build_cold_memory_from_facts(surviving_facts_rev, embedding_dim=cold_dim)
-            cold_serve_digest, cold_memory_digest = _compute_branch_serve_digest(
-                cold_mem, rt.facts_meta, rt.rules
-            )
-            if cold_memory_digest != post_memory_digest or cold_serve_digest != post_serve_digest:
-                self._runtimes.pop(br, None)
-                raise JitIntegrityError(
-                    f"Hot == Cold self-check FAILED after forget_batch on branch {br!r}."
-                )
-
-        receipt_id = (
-            f"rcpt_{utc_now_iso().replace(':', '').replace('-', '').replace('.', '')}_{secrets.token_hex(4)}"
-        )
-        issued_at_utc = utc_now_iso()
-
-        for eid, c_hash, role_k in excised_details:
-            tombstones.add_tombstone(
-                br,
-                item_id=eid,
-                content_hash=c_hash,
-                role_key=role_k,
-                reason=reason,
-                receipt_id=receipt_id,
-                excised_at_utc=issued_at_utc,
+            post_serve_digest, post_memory_digest = _compute_branch_serve_digest(
+                rt.memory, rt.facts_meta, rt.rules
             )
 
-        tombstones.save(self.paths.tombstones_path)
-        self._persist_runtime_locked(rt)
-
-        batch_splice_meta: Optional[Dict[str, Any]] = None
-        if not generate_per_item_proofs and use_native and live_nt is not None:
-            try:
-                batch_splice_meta = batch_excise_native_splice(
-                    repo_id=self.repo_id,
-                    branch=br,
-                    live_tree=live_nt,
-                    dead_tree=dead_nt,
-                    excised_ids=excised_ids,
+            if verify_cold:
+                surviving_facts_rev = [rt.facts_meta[k] for k in reversed(sorted(rt.facts_meta.keys()))]
+                cold_dim = rt.embedding_dim if len(rt.memory.dense.vectors) > 0 else self._default_embedding_dim
+                cold_mem = _build_cold_memory_from_facts(surviving_facts_rev, embedding_dim=cold_dim)
+                cold_serve_digest, cold_memory_digest = _compute_branch_serve_digest(
+                    cold_mem, rt.facts_meta, rt.rules
                 )
-            except Exception:
-                rt.live_splice_tree = None
-                rt.dead_splice_tree = None
-                raise
-            if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 4096:
-                post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
-                cold_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
-                if cold_root != batch_splice_meta["post_live_root"]:
+                if cold_memory_digest != post_memory_digest or cold_serve_digest != post_serve_digest:
+                    raise JitIntegrityError(
+                        f"Hot == Cold self-check FAILED after forget_batch on branch {br!r}."
+                    )
+
+            receipt_id = (
+                f"rcpt_{utc_now_iso().replace(':', '').replace('-', '').replace('.', '')}_{secrets.token_hex(4)}"
+            )
+            issued_at_utc = utc_now_iso()
+
+            for eid, c_hash, role_k in excised_details:
+                tombstones.add_tombstone(
+                    br,
+                    item_id=eid,
+                    content_hash=c_hash,
+                    role_key=role_k,
+                    reason=clean_reason,
+                    receipt_id=receipt_id,
+                    excised_at_utc=issued_at_utc,
+                )
+
+            tombstones.save(self.paths.tombstones_path)
+            self._persist_runtime_locked(rt)
+
+            batch_splice_meta: Optional[Dict[str, Any]] = None
+            if not generate_per_item_proofs and use_native and live_nt is not None:
+                try:
+                    batch_splice_meta = batch_excise_native_splice(
+                        repo_id=self.repo_id,
+                        branch=br,
+                        live_tree=live_nt,
+                        dead_tree=dead_nt,
+                        excised_ids=excised_ids,
+                    )
+                except Exception:
                     rt.live_splice_tree = None
                     rt.dead_splice_tree = None
-                    raise JitIntegrityError("SPLICE batch Hot == Cold live root mismatch.")
+                    raise
+                if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 4096:
+                    post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
+                    cold_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
+                    if cold_root != batch_splice_meta["post_live_root"]:
+                        rt.live_splice_tree = None
+                        rt.dead_splice_tree = None
+                        raise JitIntegrityError("SPLICE batch Hot == Cold live root mismatch.")
 
-        excised_hashes = sorted(set(c_hash for _, c_hash, _ in excised_details))
-        wal_meta: Dict[str, Any] = {
-            "batch": True,
-            "cascade": bool(cascade),
-            "target_ids": ordered_roots,
-            "excised_ids": excised_ids,
-            "cascade_descendants": cascade_descendants,
-            "excised_content_sha256": excised_hashes,
-            "reason": str(reason),
-            "pre_serve_digest": pre_serve_digest,
-            "post_serve_digest": post_serve_digest,
-            "pre_memory_digest": pre_memory_digest,
-            "post_memory_digest": post_memory_digest,
-            "hot_eq_cold_verified": bool(verify_cold),
-        }
-        if batch_splice_meta is not None:
-            wal_meta["splice_batch_roots"] = batch_splice_meta
-
-        wal_forget = append_wal_event(
-            self.paths.wal_path,
-            event_type="FORGET",
-            branch=br,
-            item_id=chosen_primary_root,
-            parent_ids=cascade_descendants,
-            source_uri="",
-            content_sha256=excised_hashes[0] if excised_hashes else "",
-            metadata=wal_meta,
-        )
-
-        seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
-        splice_block: Optional[Dict[str, Any]] = None
-        if use_splice and generate_per_item_proofs:
-            try:
-                splice_block = build_splice_merkle_proof_block(
-                    seed32,
-                    pub32,
-                    repo_id=self.repo_id,
-                    branch=br,
-                    wal_seq=int(wal_forget["seq"]),
-                    pre_live_commitments=pre_splice_live,
-                    pre_dead_ids=pre_splice_dead,
-                    excised_ids=excised_ids,
-                    live_native_tree=live_nt,
-                    dead_native_tree=dead_nt,
-                )
-            except Exception:
-                rt.live_splice_tree = None
-                rt.dead_splice_tree = None
-                raise
-            if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 2048:
-                post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
-                cold_splice_live_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
-                if cold_splice_live_root != splice_block["post_live_root"]:
-                    rt.live_splice_tree = None
-                    rt.dead_splice_tree = None
-                    raise JitIntegrityError("SPLICE Hot == Cold live root mismatch after forget_batch.")
-
-        receipt = sign_deletion_receipt(
-            seed32,
-            pub32,
-            receipt_id=receipt_id,
-            repo_id=self.repo_id,
-            branch=br,
-            root_item_id=chosen_primary_root,
-            excised_ids=excised_ids,
-            cascade=bool(cascade),
-            cascade_descendants=cascade_descendants,
-            excised_content_sha256=excised_hashes,
-            reason=str(reason),
-            issued_at_utc=issued_at_utc,
-            pre_serve_digest=pre_serve_digest,
-            post_serve_digest=post_serve_digest,
-            pre_memory_digest=pre_memory_digest,
-            post_memory_digest=post_memory_digest,
-            surviving_fact_count=len(rt.facts_meta),
-            surviving_rule_count=len(rt.rules),
-            hot_eq_cold_verified=bool(verify_cold),
-            del_sha_zero=bool(verify_cold),
-            sticky_cstar_locked=True,
-            wal_seq=int(wal_forget["seq"]),
-            wal_tip_hash=str(wal_forget["event_hash"]),
-            splice_merkle_proof=splice_block,
-        )
-
-        ok_self, errs_self = verify_deletion_receipt(
-            receipt,
-            expected_public_key=self.issuer_public_key_hex,
-            require_hot_eq_cold=bool(verify_cold),
-        )
-        if not ok_self:
-            raise JitIntegrityError(f"Self-verification of batch receipt failed: {errs_self}")
-
-        archived_path = self.paths.receipt_path(receipt_id)
-        atomic_write_json(archived_path, receipt)
-
-        exported_path_str: Optional[str] = None
-        if receipt_path is not None:
-            exp_p = Path(receipt_path).expanduser().resolve()
-            atomic_write_json(exp_p, receipt)
-            exported_path_str = str(exp_p)
-
-        receipt_sha = sha256_bytes(canonical_json_bytes(receipt))
-        append_wal_event(
-            self.paths.wal_path,
-            event_type="RECEIPT_ISSUED",
-            branch=br,
-            item_id=receipt_id,
-            parent_ids=excised_ids,
-            source_uri=str(archived_path),
-            content_sha256=receipt_sha,
-            metadata={
-                "root_item_id": chosen_primary_root,
-                "for_wal_seq": int(wal_forget["seq"]),
+            excised_hashes = sorted(set(c_hash for _, c_hash, _ in excised_details))
+            wal_meta: Dict[str, Any] = {
+                "batch": True,
+                "cascade": bool(cascade),
+                "target_ids": ordered_roots,
+                "excised_ids": excised_ids,
+                "cascade_descendants": cascade_descendants,
+                "excised_content_sha256": excised_hashes,
+                "reason": clean_reason,
+                "pre_serve_digest": pre_serve_digest,
                 "post_serve_digest": post_serve_digest,
-                "witness_requested": witness_url is not None,
-                "batch_count": len(excised_ids),
-            },
-        )
+                "pre_memory_digest": pre_memory_digest,
+                "post_memory_digest": post_memory_digest,
+                "hot_eq_cold_verified": bool(verify_cold),
+            }
+            if batch_splice_meta is not None:
+                wal_meta["splice_batch_roots"] = batch_splice_meta
 
-        if witness_url is not None:
-            witness_envelope = request_external_witness(witness_url, receipt)
-            receipt["external_witness"] = witness_envelope
+            wal_forget = append_wal_event(
+                self.paths.wal_path,
+                event_type="FORGET",
+                branch=br,
+                item_id=chosen_primary_root,
+                parent_ids=cascade_descendants,
+                source_uri="",
+                content_sha256=excised_hashes[0] if excised_hashes else "",
+                metadata=wal_meta,
+            )
+
+            seed32, pub32 = load_ed25519_keypair(self.paths.keys_dir)
+            splice_block: Optional[Dict[str, Any]] = None
+            if use_splice and generate_per_item_proofs:
+                try:
+                    splice_block = build_splice_merkle_proof_block(
+                        seed32,
+                        pub32,
+                        repo_id=self.repo_id,
+                        branch=br,
+                        wal_seq=int(wal_forget["seq"]),
+                        pre_live_commitments=pre_splice_live,
+                        pre_dead_ids=pre_splice_dead,
+                        excised_ids=excised_ids,
+                        live_native_tree=live_nt,
+                        dead_native_tree=dead_nt,
+                    )
+                except Exception:
+                    rt.live_splice_tree = None
+                    rt.dead_splice_tree = None
+                    raise
+                if verify_cold and len(rt.facts_meta) + len(rt.rules) <= 2048:
+                    post_splice_live = _collect_branch_splice_commitments(rt.facts_meta, rt.rules)
+                    cold_splice_live_root = compute_splice_live_root(self.repo_id, br, post_splice_live)
+                    if cold_splice_live_root != splice_block["post_live_root"]:
+                        rt.live_splice_tree = None
+                        rt.dead_splice_tree = None
+                        raise JitIntegrityError("SPLICE Hot == Cold live root mismatch after forget_batch.")
+
+            receipt = sign_deletion_receipt(
+                seed32,
+                pub32,
+                receipt_id=receipt_id,
+                repo_id=self.repo_id,
+                branch=br,
+                root_item_id=chosen_primary_root,
+                excised_ids=excised_ids,
+                cascade=bool(cascade),
+                cascade_descendants=cascade_descendants,
+                excised_content_sha256=excised_hashes,
+                reason=clean_reason,
+                issued_at_utc=issued_at_utc,
+                pre_serve_digest=pre_serve_digest,
+                post_serve_digest=post_serve_digest,
+                pre_memory_digest=pre_memory_digest,
+                post_memory_digest=post_memory_digest,
+                surviving_fact_count=len(rt.facts_meta),
+                surviving_rule_count=len(rt.rules),
+                hot_eq_cold_verified=bool(verify_cold),
+                del_sha_zero=bool(verify_cold),
+                sticky_cstar_locked=True,
+                wal_seq=int(wal_forget["seq"]),
+                wal_tip_hash=str(wal_forget["event_hash"]),
+                splice_merkle_proof=splice_block,
+            )
+
+            ok_self, errs_self = verify_deletion_receipt(
+                receipt,
+                expected_public_key=self.issuer_public_key_hex,
+                require_hot_eq_cold=bool(verify_cold),
+            )
+            if not ok_self:
+                raise JitIntegrityError(f"Self-verification of batch receipt failed: {errs_self}")
+
+            archived_path = self.paths.receipt_path(receipt_id)
             atomic_write_json(archived_path, receipt)
-            if exported_path_str is not None:
-                atomic_write_json(Path(exported_path_str), receipt)
+
+            exported_path_str: Optional[str] = None
+            if receipt_path is not None:
+                exp_p = Path(receipt_path).expanduser().resolve()
+                atomic_write_json(exp_p, receipt)
+                exported_path_str = str(exp_p)
+
+            receipt_sha = sha256_bytes(canonical_json_bytes(receipt))
+            append_wal_event(
+                self.paths.wal_path,
+                event_type="RECEIPT_ISSUED",
+                branch=br,
+                item_id=receipt_id,
+                parent_ids=excised_ids,
+                source_uri=str(archived_path),
+                content_sha256=receipt_sha,
+                metadata={
+                    "root_item_id": chosen_primary_root,
+                    "for_wal_seq": int(wal_forget["seq"]),
+                    "post_serve_digest": post_serve_digest,
+                    "witness_requested": witness_url is not None,
+                    "batch_count": len(excised_ids),
+                },
+            )
+
+            if witness_url is not None:
+                witness_envelope = request_external_witness(witness_url, receipt)
+                receipt["external_witness"] = witness_envelope
+                atomic_write_json(archived_path, receipt)
+                if exported_path_str is not None:
+                    atomic_write_json(Path(exported_path_str), receipt)
+        except Exception:
+            self._runtimes.pop(br, None)
+            raise
 
         return ForgetResult(
             branch=br,
@@ -1813,8 +1847,7 @@ class JitRepo:
             raise ValueError("all_branches must be a strict bool.")
         if type(verify_cold) is not bool:
             raise ValueError("verify_cold must be a strict bool.")
-        if type(reason) is not str or not reason.strip():
-            raise ValueError("reason must be a non-empty string.")
+        clean_reason = validate_reason(reason)
         if witness_url is not None:
             validate_witness_url(witness_url)
 
@@ -1825,7 +1858,7 @@ class JitRepo:
                     br=primary_br,
                     sid=sid,
                     cascade=cascade,
-                    reason=reason,
+                    reason=clean_reason,
                     receipt_path=receipt_path,
                     witness_url=witness_url,
                     verify_cold=verify_cold,
@@ -1873,7 +1906,7 @@ class JitRepo:
                         br=br_name,
                         sid=targets_for_br[0],
                         cascade=cascade,
-                        reason=reason,
+                        reason=clean_reason,
                         receipt_path=receipt_path if idx == 0 else None,
                         witness_url=witness_url,
                         verify_cold=verify_cold,
@@ -1884,7 +1917,7 @@ class JitRepo:
                         root_targets=targets_for_br,
                         primary_root_id=(sid if sid in targets_for_br else targets_for_br[0]),
                         cascade=cascade,
-                        reason=reason,
+                        reason=clean_reason,
                         receipt_path=receipt_path if idx == 0 else None,
                         witness_url=witness_url,
                         generate_per_item_proofs=True,
@@ -1898,8 +1931,10 @@ class JitRepo:
             # Propagate Sticky C* tombstones ONLY for the globally targeted `sid` and its root
             # content hashes (guaranteed absent from every branch's D_serve after the loop above);
             # never inject branch-local cascade descendant IDs onto unrelated sibling branches.
+            # Persist tombstones.json BEFORE mutating cached sibling runtimes, and evict on failure.
             tombstones = self._load_tombstones_locked()
             tombstones_changed = False
+            propagated_branches: List[Tuple[str, bool]] = []
             for br_name in all_brs:
                 bucket = tombstones.ensure_branch(br_name)
                 id_added = sid not in bucket["item_ids"]
@@ -1908,18 +1943,25 @@ class JitRepo:
                     bucket["item_ids"].add(sid)
                     bucket["content_sha256"].update(root_content_hashes)
                     tombstones_changed = True
-                    if br_name in self._runtimes:
-                        with self._runtimes[br_name].cstar._lock:
-                            self._runtimes[br_name].cstar.tombstoned_skills.add(sid)
-                            self._runtimes[br_name].cstar._revision += 1
-                        if id_added:
-                            self._runtimes[br_name].dead_splice_tree = None
+                    propagated_branches.append((br_name, id_added))
             if tombstones_changed:
-                tombstones.save(self.paths.tombstones_path)
-                for br_name, rt_cached in self._runtimes.items():
-                    bpath = self.paths.branch_path(br_name)
-                    if bpath.is_file():
-                        rt_cached.disk_sig = _file_signature(bpath, self.paths.tombstones_path)
+                try:
+                    tombstones.save(self.paths.tombstones_path)
+                    for br_name, id_added in propagated_branches:
+                        if br_name in self._runtimes:
+                            with self._runtimes[br_name].cstar._lock:
+                                self._runtimes[br_name].cstar.tombstoned_skills.add(sid)
+                                self._runtimes[br_name].cstar._revision += 1
+                            if id_added:
+                                self._runtimes[br_name].dead_splice_tree = None
+                    for br_name, rt_cached in list(self._runtimes.items()):
+                        bpath = self.paths.branch_path(br_name)
+                        if bpath.is_file():
+                            rt_cached.disk_sig = _file_signature(bpath, self.paths.tombstones_path)
+                except Exception:
+                    for br_name in all_brs:
+                        self._runtimes.pop(br_name, None)
+                    raise
 
             if primary_res is None:
                 raise JitIntegrityError("Unexpected empty primary forget result.")
@@ -1969,8 +2011,7 @@ class JitRepo:
             raise ValueError("generate_per_item_proofs must be a strict bool.")
         if type(verify_cold) is not bool:
             raise ValueError("verify_cold must be a strict bool.")
-        if type(reason) is not str or not reason.strip():
-            raise ValueError("reason must be a non-empty string.")
+        clean_reason = validate_reason(reason)
         if witness_url is not None:
             validate_witness_url(witness_url)
         root_targets = sorted(set(validate_item_id(x) for x in item_ids))
@@ -1982,7 +2023,7 @@ class JitRepo:
                 root_targets=root_targets,
                 primary_root_id=root_targets[0],
                 cascade=cascade,
-                reason=reason,
+                reason=clean_reason,
                 receipt_path=receipt_path,
                 witness_url=witness_url,
                 generate_per_item_proofs=generate_per_item_proofs,
@@ -1999,37 +2040,47 @@ class JitRepo:
 
             src_data = read_branch_serve(self.paths, src_br)
             has_dense = any(f.get("embedding_f64_b64") is not None for f in src_data["facts"])
-            write_branch_serve(
-                self.paths,
-                branch=new_br,
-                embedding_dim=(int(src_data["embedding_dim"]) if has_dense else DEFAULT_EMBEDDING_DIM),
-                facts=src_data["facts"],
-                rules=src_data["rules"],
-            )
 
-            # Inherit source branch Sticky C* tombstones so deleted secrets cannot resurrect on forks!
+            # Inherit & persist source branch Sticky C* tombstones BEFORE creating the branch
+            # serve file so a mid-fork crash can NEVER spawn a tombstone-free branch that
+            # resurrects forgotten secrets!
             tombstones = self._load_tombstones_locked()
             tombstones.inherit_branch(src_br, new_br)
-            tombstones.save(self.paths.tombstones_path)
+            try:
+                tombstones.save(self.paths.tombstones_path)
 
-            rt_new = self._get_runtime_locked(new_br)
-            serve_digest, mem_digest = _compute_branch_serve_digest(rt_new.memory, rt_new.facts_meta, rt_new.rules)
+                write_branch_serve(
+                    self.paths,
+                    branch=new_br,
+                    embedding_dim=(int(src_data["embedding_dim"]) if has_dense else self._default_embedding_dim),
+                    facts=src_data["facts"],
+                    rules=src_data["rules"],
+                )
 
-            wal_ev = append_wal_event(
-                self.paths.wal_path,
-                event_type="BRANCH_CREATE",
-                branch=new_br,
-                item_id=new_br,
-                parent_ids=(src_br,),
-                source_uri=f"jit://branch/{src_br}",
-                content_sha256="",
-                metadata={
-                    "from_branch": src_br,
-                    "fact_count": len(rt_new.facts_meta),
-                    "rule_count": len(rt_new.rules),
-                    "serve_digest": serve_digest,
-                },
-            )
+                rt_new = self._get_runtime_locked(new_br)
+                serve_digest, mem_digest = _compute_branch_serve_digest(
+                    rt_new.memory, rt_new.facts_meta, rt_new.rules
+                )
+
+                wal_ev = append_wal_event(
+                    self.paths.wal_path,
+                    event_type="BRANCH_CREATE",
+                    branch=new_br,
+                    item_id=new_br,
+                    parent_ids=(src_br,),
+                    source_uri=f"jit://branch/{src_br}",
+                    content_sha256="",
+                    metadata={
+                        "from_branch": src_br,
+                        "fact_count": len(rt_new.facts_meta),
+                        "rule_count": len(rt_new.rules),
+                        "serve_digest": serve_digest,
+                    },
+                )
+            except Exception:
+                self._runtimes.pop(new_br, None)
+                raise
+
             return {
                 "branch": new_br,
                 "from_branch": src_br,
@@ -2134,33 +2185,133 @@ class JitRepo:
             wal_ok, wal_count, wal_tip, wal_errors = verify_wal_chain(self.paths.wal_path)
             errors.extend(wal_errors)
 
-            # 2) Load live hot runtime AND pure D_serve file independently
-            rt = self._get_runtime_locked(br)
+            wal_events: List[Dict[str, Any]] = []
+            if self.paths.wal_path.is_file():
+                try:
+                    wal_events = read_wal_events(self.paths.wal_path, tolerate_torn_tail=True)
+                except JitIntegrityError:
+                    wal_events = []
+
+            # Replay WAL FORGET + BRANCH_CREATE inheritance + init embedding_dim for cross-checks
+            wal_init_embedding_dim: Optional[int] = None
+            expected_tomb_ids_by_branch: Dict[str, Set[str]] = {}
+            expected_tomb_hashes_by_branch: Dict[str, Set[str]] = {}
+            wal_receipt_events: List[Dict[str, Any]] = []
+            for ev in wal_events:
+                ev_type = ev.get("event_type")
+                ev_br = ev.get("branch")
+                ev_meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+                if ev_type == "BRANCH_CREATE" and isinstance(ev_br, str):
+                    src_br = ev_meta.get("from_branch")
+                    if ev.get("source_uri") == "jit://init" and src_br is None:
+                        raw_dim = ev_meta.get("embedding_dim")
+                        if type(raw_dim) is int and raw_dim > 0:
+                            wal_init_embedding_dim = raw_dim
+                    elif isinstance(src_br, str) and src_br:
+                        expected_tomb_ids_by_branch.setdefault(ev_br, set()).update(
+                            expected_tomb_ids_by_branch.get(src_br, set())
+                        )
+                        expected_tomb_hashes_by_branch.setdefault(ev_br, set()).update(
+                            expected_tomb_hashes_by_branch.get(src_br, set())
+                        )
+                elif ev_type == "FORGET" and isinstance(ev_br, str):
+                    excised_ids_meta = ev_meta.get("excised_ids")
+                    ids_in_ev = (
+                        [str(x) for x in excised_ids_meta if isinstance(x, str) and x]
+                        if isinstance(excised_ids_meta, list)
+                        else []
+                    )
+                    ev_item_id = ev.get("item_id")
+                    if isinstance(ev_item_id, str) and ev_item_id and ev_item_id not in ids_in_ev:
+                        ids_in_ev.append(ev_item_id)
+                    expected_tomb_ids_by_branch.setdefault(ev_br, set()).update(ids_in_ev)
+
+                    hashes_meta = ev_meta.get("excised_content_sha256")
+                    hashes_in_ev = (
+                        [str(x) for x in hashes_meta if isinstance(x, str) and x]
+                        if isinstance(hashes_meta, list)
+                        else []
+                    )
+                    ev_chash = ev.get("content_sha256")
+                    if isinstance(ev_chash, str) and ev_chash and ev_chash not in hashes_in_ev:
+                        hashes_in_ev.append(ev_chash)
+                    expected_tomb_hashes_by_branch.setdefault(ev_br, set()).update(hashes_in_ev)
+                elif ev_type == "RECEIPT_ISSUED":
+                    wal_receipt_events.append(ev)
+
+            # 2) Load repo config, tombstones (fail-closed if wiped/truncated/corrupted),
+            #    live hot runtime, AND pure D_serve file independently
+            hot_eq_cold_ok = True
+            zero_leak_ok = True
+
+            try:
+                cfg = read_repo_config(self.paths)
+                default_dim = int(cfg["embedding_dim"])
+            except JitIntegrityError as exc:
+                hot_eq_cold_ok = False
+                errors.append(str(exc))
+                default_dim = self._default_embedding_dim
+
+            if wal_init_embedding_dim is not None and default_dim != wal_init_embedding_dim:
+                hot_eq_cold_ok = False
+                errors.append(
+                    f"Repo config embedding_dim={default_dim} does not match WAL init "
+                    f"embedding_dim={wal_init_embedding_dim}."
+                )
+
+            tombstones: Optional[TombstoneRegistry] = None
+            try:
+                tombstones = self._load_tombstones_locked()
+            except JitIntegrityError as exc:
+                zero_leak_ok = False
+                errors.append(f"Sticky C* tombstones integrity failure: {exc}")
+
             serve_data = read_branch_serve(self.paths, br)
-            hot_serve_digest, hot_mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+            facts_list = list(serve_data["facts"])
+            has_dense = any(f.get("embedding_f64_b64") is not None for f in facts_list)
+            stored_dim = int(serve_data["embedding_dim"])
+            dim_e = stored_dim if has_dense else default_dim
+            if not has_dense and stored_dim != default_dim:
+                hot_eq_cold_ok = False
+                errors.append(
+                    f"D_serve branch {br!r} has 0 dense facts but leaked non-default "
+                    f"embedding_dim={stored_dim} (expected {default_dim})."
+                )
 
             # Pure D_serve reload (reads ZERO files from .jit/audit/)
-            pure_serve_mem = self.load_branch_memory(br)
+            try:
+                pure_serve_mem = self.load_branch_memory(br)
+            except JitIntegrityError as exc:
+                hot_eq_cold_ok = False
+                errors.append(str(exc))
+                pure_serve_mem = _build_cold_memory_from_facts(facts_list, embedding_dim=dim_e)
             pure_mem_digest = pure_serve_mem.canonical_digest()
 
-            hot_eq_cold_ok = pure_mem_digest == hot_mem_digest
-            if not hot_eq_cold_ok:
+            rt: Optional[_BranchRuntime] = None
+            if tombstones is not None:
+                try:
+                    rt = self._get_runtime_locked(br)
+                except JitIntegrityError as exc:
+                    zero_leak_ok = False
+                    errors.append(str(exc))
+
+            if rt is not None:
+                hot_serve_digest, hot_mem_digest = _compute_branch_serve_digest(rt.memory, rt.facts_meta, rt.rules)
+            else:
+                serve_facts_meta = {str(f["item_id"]): f for f in facts_list}
+                serve_rules_map = {str(r["item_id"]): r for r in serve_data["rules"]}
+                hot_serve_digest, hot_mem_digest = _compute_branch_serve_digest(
+                    pure_serve_mem, serve_facts_meta, serve_rules_map
+                )
+
+            if pure_mem_digest != hot_mem_digest:
+                hot_eq_cold_ok = False
                 errors.append(
                     f"Pure D_serve load digest mismatch: pure={pure_mem_digest} != hot={hot_mem_digest}"
                 )
 
             # Test n_perms random k! survivor insertion orders against canonical embedding_dim
-            facts_list = list(serve_data["facts"])
             prng = random.Random(int(seed))
-            has_dense = any(f.get("embedding_f64_b64") is not None for f in facts_list)
-            stored_dim = int(serve_data["embedding_dim"])
-            dim_e = stored_dim if has_dense else DEFAULT_EMBEDDING_DIM
-            if not has_dense and stored_dim != DEFAULT_EMBEDDING_DIM:
-                hot_eq_cold_ok = False
-                errors.append(
-                    f"D_serve branch {br!r} has 0 dense facts but leaked non-default "
-                    f"embedding_dim={stored_dim} (expected {DEFAULT_EMBEDDING_DIM})."
-                )
             for perm_idx in range(n_perms):
                 perm_facts = list(facts_list)
                 if perm_idx == 0:
@@ -2180,10 +2331,30 @@ class JitRepo:
                     break
 
             # 3) Zero tombstoned items / hashes / dangling parent references in D_serve
-            tombstones = self._load_tombstones_locked()
-            tomb_ids = tombstones.branch_item_ids(br)
-            tomb_hashes = tombstones.branch_content_hashes(br)
-            zero_leak_ok = True
+            #    AND WAL FORGET vs tombstones.json completeness cross-check (blocks wipe/truncation bypass!)
+            if tombstones is not None:
+                for t_br, req_ids in sorted(expected_tomb_ids_by_branch.items()):
+                    present_ids = tombstones.branch_item_ids(t_br)
+                    missing_ids = sorted(req_ids - present_ids)
+                    if missing_ids:
+                        zero_leak_ok = False
+                        errors.append(
+                            f"tombstones.json missing WAL-forgotten item_id(s) on branch {t_br!r}: {missing_ids}"
+                        )
+                for t_br, req_hashes in sorted(expected_tomb_hashes_by_branch.items()):
+                    present_hashes = tombstones.branch_content_hashes(t_br)
+                    missing_hashes = sorted(req_hashes - present_hashes)
+                    if missing_hashes:
+                        zero_leak_ok = False
+                        errors.append(
+                            f"tombstones.json missing WAL-forgotten content_sha256(s) on branch {t_br!r}: "
+                            f"{[h[:16] + '...' for h in missing_hashes]}"
+                        )
+                tomb_ids = tombstones.branch_item_ids(br) | expected_tomb_ids_by_branch.get(br, set())
+                tomb_hashes = tombstones.branch_content_hashes(br) | expected_tomb_hashes_by_branch.get(br, set())
+            else:
+                tomb_ids = set(expected_tomb_ids_by_branch.get(br, set()))
+                tomb_hashes = set(expected_tomb_hashes_by_branch.get(br, set()))
 
             for f in serve_data["facts"]:
                 fid = str(f["item_id"])
@@ -2215,13 +2386,16 @@ class JitRepo:
 
             # 4) Offline Ed25519 + SPLICE dual-tree receipt verification
             #    Always pin this repo's issuer_public_key + repo_id, verify explicit receipt's branch,
-            #    AND always audit archived receipts in `.jit/audit/receipts/` (never skip!).
+            #    always audit archived receipts in `.jit/audit/receipts/` (never skip!), AND
+            #    cross-check every WAL RECEIPT_ISSUED event against archived `receipts/` (blocks wipe bypass!).
             receipts_ok = True
             receipts_checked = 0
             splice_v2_seen = 0
             splice_v2_all_ok = True
             splice_total_bytes = 0
             seen_splice_receipt_ids: Set[str] = set()
+            archived_verified: Dict[str, Tuple[bool, Optional[Dict[str, Any]]]] = {}
+            resolved_receipts_dir = self.paths.receipts_dir.resolve()
 
             def _record_splice(r_ok_flag: bool, r_data_obj: Optional[Dict[str, Any]]) -> None:
                 nonlocal splice_v2_seen, splice_v2_all_ok, splice_total_bytes
@@ -2261,6 +2435,8 @@ class JitRepo:
                         )
                 receipts_checked += 1
                 _record_splice(r_ok, r_data)
+                if resolved_explicit.parent == resolved_receipts_dir and resolved_explicit.suffix == ".json":
+                    archived_verified[resolved_explicit.stem] = (r_ok, r_data)
                 if not r_ok:
                     receipts_ok = False
                     errors.extend(f"[receipt {receipt_path}] {e}" for e in r_errs)
@@ -2285,9 +2461,64 @@ class JitRepo:
                         )
                     receipts_checked += 1
                     _record_splice(r_ok, r_data)
+                    archived_verified[rfile.stem] = (r_ok, r_data)
                     if not r_ok:
                         receipts_ok = False
                         errors.extend(f"[receipt {rfile.name}] {e}" for e in r_errs)
+
+            # Cross-check WAL RECEIPT_ISSUED events against archived receipts on disk
+            for ev in wal_receipt_events:
+                rcpt_id = ev.get("item_id")
+                expected_sha = ev.get("content_sha256")
+                ev_br = ev.get("branch")
+                ev_meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+                if not isinstance(rcpt_id, str) or not rcpt_id:
+                    receipts_ok = False
+                    errors.append(f"WAL RECEIPT_ISSUED event seq={ev.get('seq')!r} has invalid receipt item_id.")
+                    continue
+                if rcpt_id not in archived_verified:
+                    receipts_ok = False
+                    errors.append(
+                        f"Missing archived receipt for WAL RECEIPT_ISSUED {rcpt_id!r} "
+                        f"(expected {self.paths.receipt_path(rcpt_id).name})."
+                    )
+                    continue
+                r_ok_flag, r_data_obj = archived_verified[rcpt_id]
+                if not r_ok_flag or not isinstance(r_data_obj, dict):
+                    receipts_ok = False
+                    continue
+                if r_data_obj.get("receipt_id") != rcpt_id:
+                    receipts_ok = False
+                    errors.append(
+                        f"Archived receipt {rcpt_id!r} internal receipt_id mismatch: "
+                        f"{r_data_obj.get('receipt_id')!r} != {rcpt_id!r}."
+                    )
+                if isinstance(ev_br, str) and r_data_obj.get("branch") != ev_br:
+                    receipts_ok = False
+                    errors.append(
+                        f"Archived receipt {rcpt_id!r} branch mismatch against WAL RECEIPT_ISSUED: "
+                        f"{r_data_obj.get('branch')!r} != {ev_br!r}."
+                    )
+                if is_lower_hex(expected_sha, 64):
+                    actual_sha = sha256_bytes(canonical_json_bytes(r_data_obj))
+                    sha_ok = hmac.compare_digest(actual_sha.encode("ascii"), str(expected_sha).encode("ascii"))
+                    if (
+                        not sha_ok
+                        and r_data_obj.get("external_witness") is not None
+                        and bool(ev_meta.get("witness_requested"))
+                    ):
+                        unwitnessed = dict(r_data_obj)
+                        unwitnessed["external_witness"] = None
+                        unwitnessed_sha = sha256_bytes(canonical_json_bytes(unwitnessed))
+                        sha_ok = hmac.compare_digest(
+                            unwitnessed_sha.encode("ascii"), str(expected_sha).encode("ascii")
+                        )
+                    if not sha_ok:
+                        receipts_ok = False
+                        errors.append(
+                            f"Archived receipt {rcpt_id!r} SHA-256 mismatch against WAL RECEIPT_ISSUED "
+                            f"(seq={ev.get('seq')})."
+                        )
 
             overall_ok = bool(wal_ok and hot_eq_cold_ok and zero_leak_ok and receipts_ok and len(errors) == 0)
             return VerifyResult(

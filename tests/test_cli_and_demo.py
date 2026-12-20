@@ -17,8 +17,8 @@ def _build_subproc_env() -> Dict[str, str]:
     repo_root = Path(__file__).resolve().parent.parent
     src_git = str(repo_root / "src")
     extra_paths = [src_git]
-    # Include sibling jubilee_v2_engine/src if jubilee_ai is loaded from workspace
-    sibling_engine = repo_root.parent / "jubilee_v2_engine" / "src"
+    # Prefer sibling jubilee_v10_release_staging/src if present (else fall back to installed package)
+    sibling_engine = repo_root.parent / "jubilee_v10_release_staging" / "src"
     if sibling_engine.is_dir():
         extra_paths.append(str(sibling_engine))
     existing = env.get("PYTHONPATH", "")

@@ -47,7 +47,7 @@ def _subproc_env() -> Dict[str, str]:
     env = dict(os.environ)
     repo_root = Path(__file__).resolve().parent.parent
     paths = [str(repo_root / "src")]
-    sibling_engine = repo_root.parent / "jubilee_v2_engine" / "src"
+    sibling_engine = repo_root.parent / "jubilee_v10_release_staging" / "src"
     if sibling_engine.is_dir():
         paths.append(str(sibling_engine))
     if env.get("PYTHONPATH"):
@@ -71,7 +71,7 @@ def _run_jit(args: List[str], *, cwd: Path) -> Tuple[int, str, str]:
 
 class TestV03NativeSplice(unittest.TestCase):
     def test_01_c99_native_vs_python_byte_exact_wire_parity(self) -> None:
-        self.assertEqual(jubilee_git.__version__, "0.3.2")
+        self.assertEqual(jubilee_git.__version__, "0.3.3")
         if not native_splice_available():
             self.skipTest("C99 compiler (clang/gcc) not present on this host; pure-Python fallback active")
         info = splice_backend_info()

@@ -2,6 +2,17 @@
 
 All notable changes to `jubilee-git` (`jbit`; legacy alias `jit`) are documented in this file.
 
+## [0.3.3] - 2026-12-20
+
+### Fixed
+- **Persisted Repository `embedding_dim` (`JitRepo.init(..., embedding_dim=N)`):** Persisted the configured default `embedding_dim` in `.jit/serve/config.json` and propagated it into initial `write_branch_serve`, WAL `BRANCH_CREATE`, empty-dense reset (`Hot == Cold`), `branch_create`, `load_branch_memory`, and `verify()` (falling back to `DEFAULT_EMBEDDING_DIM` for legacy pre-v0.3.3 repositories).
+- **Crash-Safe `branch_create` Ordering:** `tombstones.inherit_branch(...)` and `tombstones.save(...)` now execute strictly BEFORE `write_branch_serve(...)` so a mid-fork crash can never create a tombstone-free branch file that resurrects forgotten secrets.
+- **Zero Ghost In-Memory RAM State on Persistence Errors:** All mutating methods (`commit`, `forget`, `forget_batch`, `forget(..., all_branches=True)`, `branch_create`) evict cached branch runtimes on any mutation or persistence error so failed writes never serve ghost state or leak on subsequent commits.
+- **Closed `verify()` WAL vs. Tombstones & Archived Receipts Wipe Bypasses:** `JitRepo.verify()` now cross-checks every WAL `FORGET` (plus forked `BRANCH_CREATE` inheritance) against `tombstones.json` and every WAL `RECEIPT_ISSUED` against archived `.jit/audit/receipts/*.json` (existence, cryptographic verification, ID/branch binding, and SHA-256 hash), failing closed cleanly on wiped/truncated tombstones or deleted/swapped archived receipts.
+- **100% Browser WASM Gate 4 `reason` Parity:** Rejected ASCII control characters (`0x00–0x1F`, e.g., `\n`, `\r`, `\t`, `\x00`) in `reason` on both receipt creation (`forget`, `forget_batch`, `sign_deletion_receipt`) and receipt verification (`verify_deletion_receipt`).
+- **POSIX Key-File Persistence Safety:** Fixed a POSIX double-close `fd` hazard in `crypto._write_key_file` and added `_fsync_dir_posix(path.parent)` after atomic `os.replace`.
+- **Packaging, License Notice & Documentation Sync:** Added Apache-2.0 `NOTICE` (included in `pyproject.toml` `license-files`), bumped dependency to `jubilee-ai>=10.3.3`, synced rebuilt `jubilee_splice.wasm` metrics (`9,992` bytes / `9.76 KiB`, `0` imports, `0` floats), and updated README `--witness-url` example to self-hosted placeholder `https://witness.example.com/api/v4/anchor`.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

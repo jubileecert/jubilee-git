@@ -635,6 +635,33 @@ def generate_ed25519_keypair() -> Tuple[bytes, bytes]:
     return seed32, pub32
 
 
+def _fsync_dir_posix(directory: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def validate_reason(reason: Any) -> str:
+    """Validate deletion receipt `reason` string (non-empty, zero ASCII control chars 0x00-0x1f).
+
+    Enforces 100% parity with Browser WASM Gate 4 receipt canonical validation.
+    """
+    if type(reason) is not str or not reason.strip():
+        raise ValueError("reason must be a non-empty string.")
+    if any(ord(ch) < 0x20 for ch in reason):
+        raise ValueError(
+            f"reason must not contain ASCII control characters (0x00-0x1f): {reason!r}"
+        )
+    return reason
+
+
 def _write_key_file(path: Path, payload: bytes, *, restrict_mode: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
@@ -643,16 +670,14 @@ def _write_key_file(path: Path, payload: bytes, *, restrict_mode: bool) -> None:
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             fd = os.open(str(tmp_path), flags, 0o600)
             try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                fh = os.fdopen(fd, "wb")
             except Exception:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                os.close(fd)
                 raise
+            with fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.chmod(str(tmp_path), 0o600)
         else:
             with open(tmp_path, "wb") as fh:
@@ -662,6 +687,7 @@ def _write_key_file(path: Path, payload: bytes, *, restrict_mode: bool) -> None:
         os.replace(str(tmp_path), str(path))
         if restrict_mode and os.name != "nt":
             os.chmod(str(path), 0o600)
+        _fsync_dir_posix(path.parent)
     except Exception:
         try:
             if tmp_path.exists():
@@ -757,6 +783,7 @@ def sign_deletion_receipt(
     splice_merkle_proof: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Construct and Ed25519-sign a canonical Deletion Receipt (v2 with SPLICE proof or v1 fallback)."""
+    clean_reason = validate_reason(reason)
     is_v2 = splice_merkle_proof is not None
     schema_ver = DELETION_RECEIPT_SCHEMA_V2 if is_v2 else DELETION_RECEIPT_SCHEMA_V1
     dom_tag = DELETION_RECEIPT_DOMAIN_TAG_V2 if is_v2 else DELETION_RECEIPT_DOMAIN_TAG_V1
@@ -772,7 +799,7 @@ def sign_deletion_receipt(
         "cascade": bool(cascade),
         "cascade_descendants": sorted(str(x) for x in cascade_descendants),
         "excised_content_sha256": sorted(set(str(x) for x in excised_content_sha256)),
-        "reason": str(reason),
+        "reason": clean_reason,
         "issued_at_utc": str(issued_at_utc),
         "pre_serve_digest": str(pre_serve_digest),
         "post_serve_digest": str(post_serve_digest),
@@ -840,6 +867,13 @@ def verify_deletion_receipt(
         val = receipt.get(str_field)
         if type(val) is not str or not val:
             errors.append(f"Field {str_field!r} must be a non-empty string.")
+
+    reason_val = receipt.get("reason")
+    if type(reason_val) is str and reason_val:
+        if not reason_val.strip():
+            errors.append("Field 'reason' must be a non-empty, non-whitespace string.")
+        elif any(ord(ch) < 0x20 for ch in reason_val):
+            errors.append("Field 'reason' must not contain ASCII control characters (0x00-0x1f).")
 
     for list_field in ("excised_ids", "cascade_descendants", "excised_content_sha256"):
         val = receipt.get(list_field)
@@ -1126,6 +1160,7 @@ __all__ = [
     "splice_backend_info",
     "splice_radix_available",
     "utc_now_iso",
+    "validate_reason",
     "validate_witness_url",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",

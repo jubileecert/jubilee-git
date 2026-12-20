@@ -58,7 +58,7 @@ def _subproc_env(extra: Optional[Dict[str, str]] = None, remove_keys: Tuple[str,
         env.pop(k, None)
     repo_root = Path(__file__).resolve().parent.parent
     paths = [str(repo_root / "src")]
-    sibling_engine = repo_root.parent / "jubilee_v2_engine" / "src"
+    sibling_engine = repo_root.parent / "jubilee_v10_release_staging" / "src"
     if sibling_engine.is_dir():
         paths.append(str(sibling_engine))
     if env.get("PYTHONPATH"):
@@ -626,10 +626,10 @@ class TestV032Hardening(unittest.TestCase):
             repo = JitRepo.init(Path(tmp) / ".jit")
             server = JitMcpServer(repo)
 
-            # Verify SERVER_VERSION == __version__ == "0.3.2"
+            # Verify SERVER_VERSION == __version__ == "0.3.3"
             init_resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
             self.assertIsNotNone(init_resp)
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.2")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.3")
             self.assertEqual(jit_mcp.SERVER_VERSION, jubilee_git.__version__)
 
             # 1) jit_remember with explicit JSON null (`None`) for optional args

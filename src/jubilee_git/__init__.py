@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 from .crypto import (
     ANCHOR_V4_SCHEMA,
@@ -21,6 +21,7 @@ from .crypto import (
     native_splice_available,
     splice_backend_info,
     splice_radix_available,
+    validate_reason,
     validate_witness_url,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
@@ -98,6 +99,7 @@ __all__ = [
     "run_mcp_stdio_server",
     "splice_backend_info",
     "splice_radix_available",
+    "validate_reason",
     "validate_witness_url",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",

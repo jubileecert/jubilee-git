@@ -50,7 +50,7 @@ def _subproc_env() -> Dict[str, str]:
     env = dict(os.environ)
     repo_root = Path(__file__).resolve().parent.parent
     paths = [str(repo_root / "src")]
-    sibling_engine = repo_root.parent / "jubilee_v2_engine" / "src"
+    sibling_engine = repo_root.parent / "jubilee_v10_release_staging" / "src"
     if sibling_engine.is_dir():
         paths.append(str(sibling_engine))
     if env.get("PYTHONPATH"):
@@ -74,7 +74,7 @@ def _run_jit(args: List[str], *, cwd: Path) -> Tuple[int, str, str]:
 
 class TestV02SpliceMerkleReceipts(unittest.TestCase):
     def test_01_v2_receipt_single_cascade_and_no_cascade_splice_proofs(self) -> None:
-        self.assertEqual(jubilee_git.__version__, "0.3.2")
+        self.assertEqual(jubilee_git.__version__, "0.3.3")
         self.assertTrue(splice_radix_available())
 
         with tempfile.TemporaryDirectory(prefix="jit_v02_splice_") as tmp:

@@ -19,7 +19,7 @@ def _build_subproc_env() -> Dict[str, str]:
     env = dict(os.environ)
     repo_root = Path(__file__).resolve().parent.parent
     paths = [str(repo_root / "src")]
-    sibling_engine = repo_root.parent / "jubilee_v2_engine" / "src"
+    sibling_engine = repo_root.parent / "jubilee_v10_release_staging" / "src"
     if sibling_engine.is_dir():
         paths.append(str(sibling_engine))
     if env.get("PYTHONPATH"):
