@@ -12,7 +12,7 @@ Every AI agent memory tool today (`MEMORY.md`, vector MCPs, Mem0, Zep, Letta) ev
 
 - `jbit init` / `jbit commit` / `jbit query` / `jbit forget --cascade` / `jbit forget-batch` / `jbit branch` / `jbit checkout` / `jbit status` / `jbit log` / `jbit verify` / `jbit mcp` / `jbit demo` *(legacy aliases `jit` and `jubilee-git` remain supported)*
 - **Zero GPU required. Zero cloud lock-in. Zero external MCP dependencies.**
-- **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record local GDPR batch deletion (`125 ms`), automatic pure-Python fallback, and client-side WebAssembly verification (`9.7 KiB`, `0` imports, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
+- **Freestanding C99 `NativeSpliceTree` acceleration (`v0.3.0+`):** `~4–10 µs` SPLICE proofs, sub-second `200,000`-record raw C99 `NativeSpliceTree.delete_batch` radix excision (`~125 ms` on the raw Merkle tree; distinct from full JSON/WAL/BM25 `JitRepo.forget_batch()` persistence), automatic pure-Python fallback, and client-side WebAssembly verification (`9.7 KiB`, `0` imports, zero bytes uploaded) at **[`https://jubileecert.com/verify/?splice=1`](https://jubileecert.com/verify/?splice=1)**.
 
 ---
 

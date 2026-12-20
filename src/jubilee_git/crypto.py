@@ -49,6 +49,7 @@ except ImportError:  # pragma: no cover - graceful compatibility with jubilee-ai
     _HAS_SPLICE_RADIX = False
     _HAS_NATIVE_SPLICE_API = False
 
+from . import __version__
 from .errors import JitIntegrityError, JitWitnessError
 
 DELETION_RECEIPT_SCHEMA_V1: str = "jubilee.git.deletion_receipt.v1"
@@ -801,6 +802,7 @@ def verify_deletion_receipt(
     receipt: Mapping[str, Any],
     *,
     expected_public_key: Optional[str] = None,
+    require_hot_eq_cold: bool = True,
 ) -> Tuple[bool, List[str]]:
     """Fail-closed offline RFC 8032 Ed25519 + SPLICE dual-tree verification of v1 and v2 receipts."""
     errors: List[str] = []
@@ -858,10 +860,18 @@ def verify_deletion_receipt(
         if type(receipt.get(bool_field)) is not bool:
             errors.append(f"Field {bool_field!r} must be a strict bool.")
 
-    if receipt.get("hot_eq_cold_verified") is not True:
-        errors.append("hot_eq_cold_verified must be True.")
-    if receipt.get("del_sha_zero") is not True:
-        errors.append("del_sha_zero must be True.")
+    if require_hot_eq_cold:
+        if receipt.get("hot_eq_cold_verified") is not True:
+            errors.append("hot_eq_cold_verified must be True.")
+        if receipt.get("del_sha_zero") is not True:
+            errors.append("del_sha_zero must be True.")
+    else:
+        if (
+            type(receipt.get("hot_eq_cold_verified")) is bool
+            and type(receipt.get("del_sha_zero")) is bool
+            and receipt.get("hot_eq_cold_verified") != receipt.get("del_sha_zero")
+        ):
+            errors.append("hot_eq_cold_verified and del_sha_zero must match when cold verification is optional.")
     if receipt.get("sticky_cstar_locked") is not True:
         errors.append("sticky_cstar_locked must be True.")
 
@@ -907,6 +917,13 @@ def verify_deletion_receipt(
         ):
             return False, ["issuer_public_key does not match expected repository public key."]
 
+    # Unconditionally bind repo_id to the issuer Ed25519 public key even in standalone offline mode
+    derived_repo_id = derive_repo_id(pub32)
+    if not hmac.compare_digest(str(receipt["repo_id"]).encode("utf-8"), derived_repo_id.encode("utf-8")):
+        return False, [
+            f"repo_id {receipt['repo_id']!r} does not match issuer_public_key-derived repo_id {derived_repo_id!r}."
+        ]
+
     signed_body = {k: receipt[k] for k in expected_signed_keys}
     msg = _receipt_signing_bytes(signed_body, expected_dom_tag)
     if not ed25519_verify(pub32, msg, sig64):
@@ -931,6 +948,7 @@ def verify_deletion_receipt_file(
     receipt_path: Path,
     *,
     expected_public_key: Optional[str] = None,
+    require_hot_eq_cold: bool = True,
 ) -> Tuple[bool, List[str], Optional[Dict[str, Any]]]:
     """Read a JSON deletion receipt file strictly and verify its Ed25519 + SPLICE proofs offline."""
     p = Path(receipt_path)
@@ -943,7 +961,11 @@ def verify_deletion_receipt_file(
         return False, [f"Malformed or non-strict JSON in receipt file {p}: {exc}"], None
     if not isinstance(data, dict):
         return False, [f"Receipt JSON root must be an object in {p}."], None
-    ok, errs = verify_deletion_receipt(data, expected_public_key=expected_public_key)
+    ok, errs = verify_deletion_receipt(
+        data,
+        expected_public_key=expected_public_key,
+        require_hot_eq_cold=require_hot_eq_cold,
+    )
     return ok, errs, data
 
 
@@ -983,11 +1005,22 @@ def build_anchor_v4_commitment(receipt: Mapping[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def _normalize_witness_endpoint(witness_url: str) -> str:
-    raw = str(witness_url).strip()
+def validate_witness_url(witness_url: str) -> str:
+    """Validate and normalize an optional external witness URL fail-closed before any repo mutation."""
+    if type(witness_url) is not str:
+        raise JitWitnessError(f"Invalid witness_url (must be a string, got {type(witness_url).__name__}).")
+    raw = witness_url.strip()
+    if not raw or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
+        raise JitWitnessError(f"Invalid witness_url (empty or contains whitespace/control characters): {witness_url!r}")
     parsed = urllib.parse.urlparse(raw)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
+    if not host:
+        raise JitWitnessError(f"Invalid witness_url (missing host): {witness_url!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise JitWitnessError(f"Invalid witness_url port in {witness_url!r}: {exc}") from exc
     if scheme == "https":
         pass
     elif scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
@@ -996,12 +1029,14 @@ def _normalize_witness_endpoint(witness_url: str) -> str:
         raise JitWitnessError(
             f"Unsupported witness_url scheme/host {witness_url!r}: require https:// (or http:// on loopback only)."
         )
-    if not host:
-        raise JitWitnessError(f"Invalid witness_url (missing host): {witness_url!r}")
     path = parsed.path or ""
     if path in ("", "/"):
         parsed = parsed._replace(path="/api/v4/anchor")
     return urllib.parse.urlunparse(parsed)
+
+
+def _normalize_witness_endpoint(witness_url: str) -> str:
+    return validate_witness_url(witness_url)
 
 
 def request_external_witness(
@@ -1011,7 +1046,7 @@ def request_external_witness(
     timeout_seconds: float = 10.0,
 ) -> Dict[str, Any]:
     """POST zero-plaintext root commitments to an optional external witness (Anchor v4 compatible)."""
-    endpoint = _normalize_witness_endpoint(witness_url)
+    endpoint = validate_witness_url(witness_url)
     commitment = build_anchor_v4_commitment(receipt)
     body_bytes = json.dumps(commitment, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     req = urllib.request.Request(
@@ -1020,7 +1055,7 @@ def request_external_witness(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "jubilee-git/0.3.0",
+            "User-Agent": f"jubilee-git/{__version__}",
         },
         method="POST",
     )
@@ -1091,6 +1126,7 @@ __all__ = [
     "splice_backend_info",
     "splice_radix_available",
     "utc_now_iso",
+    "validate_witness_url",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",
     "verify_splice_merkle_proof_block",

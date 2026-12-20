@@ -19,9 +19,18 @@ import math
 import os
 import re
 import secrets
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+if os.name == "nt":
+    import msvcrt  # type: ignore[import-not-found]
+    fcntl = None  # type: ignore[assignment]
+else:
+    msvcrt = None  # type: ignore[assignment]
+    import fcntl  # type: ignore[import-not-found]
 
 import numpy as np
 
@@ -118,6 +127,121 @@ def atomic_write_json(path: Path, obj: Any) -> None:
     atomic_write_bytes(path, canonical_json_bytes(obj))
 
 
+class _ProcessLockState:
+    __slots__ = ("rlock", "depth", "fh")
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fh: Optional[Any] = None
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, _ProcessLockState] = {}
+
+
+class RepoFileLock:
+    """Cross-process advisory file lock (`.jit/audit/.lock`) via stdlib `msvcrt`/`fcntl`.
+
+    Re-entrant within the same thread (via a process-local per-path `RLock`), serializes
+    concurrent threads in the same process AND concurrent processes on Windows/macOS/Linux,
+    and always closes the underlying OS file handle on exit so temp directories clean up cleanly.
+    """
+
+    def __init__(self, lock_path: Path, *, timeout_seconds: float = 30.0) -> None:
+        self.lock_path = Path(lock_path)
+        self.timeout_seconds = float(timeout_seconds)
+        self._state: Optional[_ProcessLockState] = None
+
+    def _get_state(self) -> _ProcessLockState:
+        key = os.path.normcase(str(self.lock_path.resolve()))
+        with _PATH_LOCKS_GUARD:
+            st = _PATH_LOCKS.get(key)
+            if st is None:
+                st = _ProcessLockState()
+                _PATH_LOCKS[key] = st
+            return st
+
+    def __enter__(self) -> "RepoFileLock":
+        st = self._get_state()
+        st.rlock.acquire()
+        self._state = st
+        fh: Optional[Any] = None
+        try:
+            if st.depth == 0:
+                self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fh = os.fdopen(fd, "r+b")
+                except Exception:
+                    os.close(fd)
+                    raise
+
+                deadline = time.monotonic() + self.timeout_seconds
+                if os.name == "nt":
+                    while True:
+                        fh.seek(0)
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out waiting for repository lock: {self.lock_path}"
+                                )
+                            time.sleep(0.005)
+                else:
+                    while True:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out waiting for repository lock: {self.lock_path}"
+                                )
+                            time.sleep(0.005)
+                st.fh = fh
+            st.depth += 1
+            return self
+        except Exception:
+            if fh is not None and st.fh is not fh:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            st.rlock.release()
+            self._state = None
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        st = self._state
+        self._state = None
+        if st is None:
+            return
+        try:
+            st.depth = max(0, st.depth - 1)
+            if st.depth == 0 and st.fh is not None:
+                fh = st.fh
+                st.fh = None
+                try:
+                    if os.name == "nt":
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                finally:
+                    fh.close()
+        finally:
+            st.rlock.release()
+
+
 def encode_embedding_f64_b64(embedding: np.ndarray) -> str:
     """Encode a finite non-zero 1D embedding vector as canonical little-endian float64 base64."""
     raw = np.asarray(embedding)
@@ -171,6 +295,10 @@ class JitPaths:
         return self.audit_dir / "wal.jsonl"
 
     @property
+    def lock_path(self) -> Path:
+        return self.audit_dir / ".lock"
+
+    @property
     def keys_dir(self) -> Path:
         return self.audit_dir / "keys"
 
@@ -198,30 +326,61 @@ class JitPaths:
         return self.receipts_dir / f"{receipt_id}.json"
 
 
-def read_wal_events(wal_path: Path) -> List[Dict[str, Any]]:
-    """Read all events from `.jit/audit/wal.jsonl` strictly."""
+def _parse_wal_lines(wal_path: Path) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+    """Parse `.jit/audit/wal.jsonl`, distinguishing torn trailing lines from interior corruption.
+
+    Returns `(events, torn_tail_error, missing_trailing_newline)`.
+    Raises `JitIntegrityError` immediately if any non-final (interior) line is corrupt.
+    """
     if not wal_path.is_file():
-        return []
+        return [], None, False
     events: List[Dict[str, Any]] = []
     raw_bytes = wal_path.read_bytes()
     if not raw_bytes:
-        return events
+        return events, None, False
+    missing_trailing_nl = not raw_bytes.endswith(b"\n")
     lines = raw_bytes.splitlines()
+    torn_tail_error: Optional[str] = None
+    total_lines = len(lines)
     for line_no, raw_line in enumerate(lines, 1):
+        is_last = line_no == total_lines
         if not raw_line.strip():
-            raise JitIntegrityError(f"Unexpected blank line in WAL at line {line_no}.")
+            msg = f"Unexpected blank line in WAL at line {line_no}."
+            if is_last:
+                torn_tail_error = f"Torn or blank trailing line in WAL at line {line_no}."
+                break
+            raise JitIntegrityError(msg)
         try:
             obj = loads_strict_json(raw_line)
         except Exception as exc:
+            if is_last:
+                torn_tail_error = f"Torn trailing partial JSON line in WAL at line {line_no}: {exc}"
+                break
             raise JitIntegrityError(f"Malformed JSON in WAL at line {line_no}: {exc}") from exc
         if not isinstance(obj, dict):
+            if is_last:
+                torn_tail_error = f"Torn trailing non-object entry in WAL at line {line_no}."
+                break
             raise JitIntegrityError(f"WAL entry at line {line_no} is not a JSON object.")
         events.append(obj)
+    return events, torn_tail_error, missing_trailing_nl
+
+
+def read_wal_events(wal_path: Path, *, tolerate_torn_tail: bool = False) -> List[Dict[str, Any]]:
+    """Read events from `.jit/audit/wal.jsonl`.
+
+    When `tolerate_torn_tail=False` (default), raises `JitIntegrityError` on any torn trailing
+    partial JSON line. When `tolerate_torn_tail=True`, safely returns the valid prefix events
+    so read-only recovery/inspection commands do not crash unexpectedly.
+    """
+    events, torn_tail_error, _missing_nl = _parse_wal_lines(wal_path)
+    if torn_tail_error is not None and not tolerate_torn_tail:
+        raise JitIntegrityError(torn_tail_error)
     return events
 
 
 def verify_wal_chain(wal_path: Path) -> Tuple[bool, int, str, List[str]]:
-    """Verify full hash-chain integrity of `.jit/audit/wal.jsonl`.
+    """Verify full hash-chain integrity of `.jit/audit/wal.jsonl` (fail-closed on torn tails).
 
     Returns `(ok, event_count, tip_hash, errors)`.
     """
@@ -229,7 +388,7 @@ def verify_wal_chain(wal_path: Path) -> Tuple[bool, int, str, List[str]]:
     if not wal_path.is_file():
         return False, 0, GENESIS_WAL_HASH, [f"Missing audit WAL file: {wal_path}"]
     try:
-        events = read_wal_events(wal_path)
+        events, torn_tail_error, missing_trailing_nl = _parse_wal_lines(wal_path)
     except JitIntegrityError as exc:
         return False, 0, GENESIS_WAL_HASH, [str(exc)]
 
@@ -269,6 +428,11 @@ def verify_wal_chain(wal_path: Path) -> Tuple[bool, int, str, List[str]]:
         prev_hash = str(ev["event_hash"])
         expected_seq += 1
 
+    if torn_tail_error is not None:
+        errors.append(torn_tail_error)
+    elif missing_trailing_nl:
+        errors.append("WAL file missing terminating newline (possible torn trailing write).")
+
     return len(errors) == 0, len(events), prev_hash, errors
 
 
@@ -283,10 +447,14 @@ def append_wal_event(
     content_sha256: str = "",
     metadata: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Append one hash-chained, fsynced event line to `.jit/audit/wal.jsonl`."""
+    """Atomically append one hash-chained, fsynced event line to `.jit/audit/wal.jsonl`."""
     if event_type not in WAL_EVENT_TYPES:
         raise ValueError(f"Unsupported WAL event_type: {event_type!r}")
-    events = read_wal_events(wal_path)
+    events, torn_tail_error, missing_trailing_nl = _parse_wal_lines(wal_path)
+    if torn_tail_error is not None:
+        raise JitIntegrityError(torn_tail_error)
+    if missing_trailing_nl:
+        raise JitIntegrityError("WAL file missing terminating newline (possible torn trailing write).")
     if events:
         last = events[-1]
         seq = int(last["seq"]) + 1
@@ -312,12 +480,8 @@ def append_wal_event(
     line = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode(
         "ascii"
     )
-    wal_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(wal_path, "ab") as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
-    _fsync_dir_posix(wal_path.parent)
+    existing = wal_path.read_bytes() if wal_path.is_file() else b""
+    atomic_write_bytes(wal_path, existing + line)
     return record
 
 
@@ -565,6 +729,7 @@ def write_branch_serve(
 __all__ = [
     "BRANCH_SCHEMA_VERSION",
     "JitPaths",
+    "RepoFileLock",
     "TOMBSTONES_SCHEMA_VERSION",
     "TombstoneRegistry",
     "WAL_EVENT_TYPES",

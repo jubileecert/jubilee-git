@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__ = "0.3.2"
+
 from .crypto import (
     ANCHOR_V4_SCHEMA,
     DELETION_RECEIPT_DOMAIN_TAG,
@@ -19,6 +21,7 @@ from .crypto import (
     native_splice_available,
     splice_backend_info,
     splice_radix_available,
+    validate_witness_url,
     verify_deletion_receipt,
     verify_deletion_receipt_file,
 )
@@ -52,8 +55,6 @@ from .repo import (
     resolve_jit_dir,
     verify_receipt_offline,
 )
-
-__version__ = "0.3.1"
 
 __all__ = [
     "ANCHOR_V4_SCHEMA",
@@ -97,6 +98,7 @@ __all__ = [
     "run_mcp_stdio_server",
     "splice_backend_info",
     "splice_radix_available",
+    "validate_witness_url",
     "verify_deletion_receipt",
     "verify_deletion_receipt_file",
     "verify_receipt_offline",

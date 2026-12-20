@@ -23,6 +23,7 @@ import numpy as np
 import jubilee_git
 from jubilee_git import JitRepo, char_ngram_embedding
 from jubilee_git import cli as jit_cli
+from jubilee_git import mcp_server as jit_mcp
 from jubilee_git import repo as jit_repo_mod
 
 
@@ -101,6 +102,7 @@ class TestV10CompatAndPackaging(unittest.TestCase):
             self.assertEqual(proj["name"], "jubilee-git")
             self.assertEqual(proj["version"], jubilee_git.__version__)
             self.assertEqual(proj["version"], jit_cli.__version__)
+            self.assertEqual(proj["version"], jit_mcp.SERVER_VERSION)
             self.assertEqual(proj["license"], "Apache-2.0")
             self.assertEqual(proj["scripts"]["jbit"], "jubilee_git.cli:main")
             self.assertEqual(proj["scripts"]["jubilee-git"], "jubilee_git.cli:main")
@@ -109,6 +111,7 @@ class TestV10CompatAndPackaging(unittest.TestCase):
             self.assertRegex(raw_toml, r'(?m)^name\s*=\s*"jubilee-git"$')
             self.assertRegex(raw_toml, rf'(?m)^version\s*=\s*"{re.escape(jubilee_git.__version__)}"$')
             self.assertEqual(jubilee_git.__version__, jit_cli.__version__)
+            self.assertEqual(jubilee_git.__version__, jit_mcp.SERVER_VERSION)
             self.assertRegex(raw_toml, r'(?m)^license\s*=\s*"Apache-2\.0"$')
             self.assertIn('jbit = "jubilee_git.cli:main"', raw_toml)
             self.assertIn('jubilee-git = "jubilee_git.cli:main"', raw_toml)

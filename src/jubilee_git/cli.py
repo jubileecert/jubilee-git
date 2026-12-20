@@ -62,7 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dir",
         dest="init_dir",
         default=None,
-        help="Target .jit repository directory (default: ./.jit).",
+        help="Target .jit repository directory (default: $JBIT_DIR, $JIT_DIR, or ./.jit).",
     )
     p_init.add_argument(
         "--branch",
@@ -122,12 +122,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exact Hot==Cold unlearning with cascade excision, Sticky C* lock, and Ed25519 receipt.",
     )
     p_forget.add_argument("item_id", help="ID of the fact or standing rule to permanently forget.")
-    p_forget.add_argument(
-        "--no-cascade",
+    p_forget_cascade = p_forget.add_mutually_exclusive_group()
+    p_forget_cascade.add_argument(
+        "--cascade",
+        dest="cascade",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
+        help="Cascade deletion to provenance DAG descendants (default).",
+    )
+    p_forget_cascade.add_argument(
+        "--no-cascade",
+        dest="cascade",
+        action="store_false",
+        default=argparse.SUPPRESS,
         help="Do not cascade deletion to provenance DAG descendants.",
     )
+    p_forget.set_defaults(cascade=True)
     p_forget.add_argument("--reason", default="user_forget", help="Audit reason for deletion receipt.")
     p_forget.add_argument("--receipt", dest="receipt_path", default=None, help="Export Ed25519 receipt JSON to PATH.")
     p_forget.add_argument(
@@ -156,12 +166,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional newline-delimited file of item IDs to forget.",
     )
-    p_fbatch.add_argument(
-        "--no-cascade",
+    p_fbatch_cascade = p_fbatch.add_mutually_exclusive_group()
+    p_fbatch_cascade.add_argument(
+        "--cascade",
+        dest="cascade",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
+        help="Cascade deletion to provenance DAG descendants (default).",
+    )
+    p_fbatch_cascade.add_argument(
+        "--no-cascade",
+        dest="cascade",
+        action="store_false",
+        default=argparse.SUPPRESS,
         help="Do not cascade deletion to provenance DAG descendants.",
     )
+    p_fbatch.set_defaults(cascade=True)
     p_fbatch.add_argument(
         "--no-per-item-proofs",
         action="store_true",
@@ -220,7 +240,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool) -> int:
-    target = ns.init_dir if ns.init_dir is not None else (repo_arg if repo_arg is not None else ".jit")
+    target = ns.init_dir if ns.init_dir is not None else repo_arg
     repo = JitRepo.init(target, default_branch=ns.branch, exist_ok=bool(ns.exist_ok))
     st = repo.status()
     payload = {
@@ -304,7 +324,7 @@ def _cmd_forget(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
     res = repo.forget(
         ns.item_id,
         branch=ns.branch,
-        cascade=not bool(ns.no_cascade),
+        cascade=bool(ns.cascade),
         reason=str(ns.reason),
         receipt_path=ns.receipt_path,
         witness_url=ns.witness_url,
@@ -319,7 +339,7 @@ def _cmd_forget(ns: argparse.Namespace, repo_arg: Optional[str], use_json: bool)
             print(f"  cascade_descendants: {', '.join(res.cascade_descendants)}")
         print(f"  pre_serve_digest   : {res.pre_serve_digest[:24]}...")
         print(f"  post_serve_digest  : {res.post_serve_digest[:24]}...")
-        print(f"  hot_eq_cold        : {'VERIFIED (DelSHA == 0)' if res.hot_eq_cold_verified else 'FAILED'}")
+        print(f"  hot_eq_cold        : {'VERIFIED (DelSHA == 0)' if res.hot_eq_cold_verified else 'UNVERIFIED'}")
         print(f"  sticky_cstar       : {'LOCKED' if res.sticky_cstar_locked else 'UNLOCKED'}")
         print(f"  receipt_id         : {res.receipt_id}")
         print(f"  receipt_file       : {res.receipt_file}")
@@ -342,7 +362,7 @@ def _cmd_forget_batch(ns: argparse.Namespace, repo_arg: Optional[str], use_json:
     res = repo.forget_batch(
         ids,
         branch=ns.branch,
-        cascade=not bool(ns.no_cascade),
+        cascade=bool(ns.cascade),
         reason=str(ns.reason),
         receipt_path=ns.receipt_path,
         witness_url=ns.witness_url,
@@ -355,7 +375,7 @@ def _cmd_forget_batch(ns: argparse.Namespace, repo_arg: Optional[str], use_json:
         print(f"  root_item_id       : {res.root_item_id}")
         print(f"  pre_serve_digest   : {res.pre_serve_digest[:24]}...")
         print(f"  post_serve_digest  : {res.post_serve_digest[:24]}...")
-        print(f"  hot_eq_cold        : {'VERIFIED (DelSHA == 0)' if res.hot_eq_cold_verified else 'FAILED'}")
+        print(f"  hot_eq_cold        : {'VERIFIED (DelSHA == 0)' if res.hot_eq_cold_verified else 'UNVERIFIED'}")
         print(f"  sticky_cstar       : {'LOCKED' if res.sticky_cstar_locked else 'UNLOCKED'}")
         print(f"  receipt_id         : {res.receipt_id}")
         print(f"  receipt_file       : {res.receipt_file}")

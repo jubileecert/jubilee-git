@@ -71,7 +71,7 @@ def _run_jit(args: List[str], *, cwd: Path) -> Tuple[int, str, str]:
 
 class TestV03NativeSplice(unittest.TestCase):
     def test_01_c99_native_vs_python_byte_exact_wire_parity(self) -> None:
-        self.assertEqual(jubilee_git.__version__, "0.3.1")
+        self.assertEqual(jubilee_git.__version__, "0.3.2")
         if not native_splice_available():
             self.skipTest("C99 compiler (clang/gcc) not present on this host; pure-Python fallback active")
         info = splice_backend_info()
@@ -158,6 +158,15 @@ class TestV03NativeSplice(unittest.TestCase):
             repo.commit("Post-warmup fact W-100.", item_id="w_100")
             repo.commit("Post-warmup standing rule.", item_id="r_post", is_rule=True, priority=2)
 
+            rt_pre_batch = repo._get_runtime_locked("main")
+            expected_pre_batch_live_root = jit_crypto.compute_splice_live_root(
+                repo.repo_id,
+                "main",
+                jit_repo_mod._collect_branch_splice_commitments(
+                    rt_pre_batch.facts_meta, rt_pre_batch.rules
+                ),
+            )
+
             # Batch forget WITH per-item v2 SPLICE proofs (including provenance cascades!)
             rcpt_v2 = work / "batch_v2.json"
             fb1 = repo.forget_batch(
@@ -172,8 +181,9 @@ class TestV03NativeSplice(unittest.TestCase):
             self.assertEqual(sorted(fb1.cascade_descendants), ["c_1", "r_2"])
             smp = fb1.receipt["splice_merkle_proof"]
             self.assertEqual(len(smp["steps"]), 5)
-            self.assertEqual(smp["pre_live_root"], f1.receipt["splice_merkle_proof"]["post_live_root"]
-                             if False else smp["pre_live_root"])
+            self.assertNotEqual(smp["pre_live_root"], f1.receipt["splice_merkle_proof"]["post_live_root"])
+            self.assertEqual(smp["pre_live_root"], expected_pre_batch_live_root)
+            self.assertEqual(smp["pre_dead_root"], f1.receipt["splice_merkle_proof"]["post_dead_root"])
             expected_backend = "c99_native" if native_splice_available() else "python_fallback"
             off1 = verify_receipt_offline(rcpt_v2, expected_public_key=repo.issuer_public_key_hex)
             self.assertTrue(off1["ok"], f"batch v2 receipt failed: {off1['errors']}")

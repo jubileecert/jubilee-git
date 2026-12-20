@@ -12,11 +12,12 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Tuple, Union
 
+from . import __version__
 from .errors import JitError
 from .repo import JitRepo
 
 SERVER_NAME: str = "jubilee-git"
-SERVER_VERSION: str = "0.3.1"
+SERVER_VERSION: str = __version__
 DEFAULT_PROTOCOL_VERSION: str = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: frozenset[str] = frozenset(
     {"2024-11-05", "2025-03-26", "2025-06-18"}
@@ -309,20 +310,62 @@ class JitMcpServer:
             "isError": bool(is_error),
         }
 
+    @staticmethod
+    def _opt_str(args: Mapping[str, Any], key: str, default: str = "") -> str:
+        val = args.get(key)
+        if val is None:
+            return default
+        if type(val) is not str:
+            raise ValueError(f"Argument {key!r} must be a string.")
+        return val
+
+    @staticmethod
+    def _opt_nullable_str(args: Mapping[str, Any], key: str) -> Optional[str]:
+        val = args.get(key)
+        if val is None:
+            return None
+        if type(val) is not str:
+            raise ValueError(f"Argument {key!r} must be a string.")
+        return val
+
+    @staticmethod
+    def _opt_str_list(args: Mapping[str, Any], key: str) -> Tuple[str, ...]:
+        val = args.get(key)
+        if val is None:
+            return ()
+        if not isinstance(val, (list, tuple)) or not all(type(x) is str for x in val):
+            raise ValueError(f"Argument {key!r} must be a list of strings.")
+        return tuple(val)
+
+    @staticmethod
+    def _opt_int(args: Mapping[str, Any], key: str, default: int) -> int:
+        val = args.get(key)
+        if val is None:
+            return default
+        if type(val) is not int:
+            raise ValueError(f"Argument {key!r} must be an integer.")
+        return val
+
+    @staticmethod
+    def _opt_bool(args: Mapping[str, Any], key: str, default: bool) -> bool:
+        val = args.get(key)
+        if val is None:
+            return default
+        if type(val) is not bool:
+            raise ValueError(f"Argument {key!r} must be a boolean.")
+        return val
+
     def _dispatch_tool(self, name: str, args: Mapping[str, Any]) -> Dict[str, Any]:
         if name == "jit_remember":
             text = args.get("text")
             if type(text) is not str:
                 raise ValueError("Missing or invalid required argument 'text' (must be string).")
-            parents_raw = args.get("parents", ())
-            if not isinstance(parents_raw, (list, tuple)):
-                raise ValueError("Argument 'parents' must be a list of strings.")
             res = self.repo.commit(
                 text,
-                item_id=args.get("item_id"),
-                branch=args.get("branch"),
-                parents=tuple(str(p) for p in parents_raw),
-                source=str(args.get("source", "")),
+                item_id=self._opt_nullable_str(args, "item_id"),
+                branch=self._opt_nullable_str(args, "branch"),
+                parents=self._opt_str_list(args, "parents"),
+                source=self._opt_str(args, "source", ""),
                 is_rule=False,
             )
             return res.to_dict()
@@ -331,18 +374,13 @@ class JitMcpServer:
             text = args.get("text")
             if type(text) is not str:
                 raise ValueError("Missing or invalid required argument 'text' (must be string).")
-            priority = args.get("priority", 1)
-            if type(priority) is not int:
-                raise ValueError("Argument 'priority' must be an integer.")
-            parents_raw = args.get("parents", ())
-            if not isinstance(parents_raw, (list, tuple)):
-                raise ValueError("Argument 'parents' must be a list of strings.")
+            priority = self._opt_int(args, "priority", 1)
             res = self.repo.commit(
                 text,
-                item_id=args.get("item_id"),
-                branch=args.get("branch"),
-                parents=tuple(str(p) for p in parents_raw),
-                source=str(args.get("source", "")),
+                item_id=self._opt_nullable_str(args, "item_id"),
+                branch=self._opt_nullable_str(args, "branch"),
+                parents=self._opt_str_list(args, "parents"),
+                source=self._opt_str(args, "source", ""),
                 is_rule=True,
                 priority=priority,
             )
@@ -352,15 +390,13 @@ class JitMcpServer:
             q = args.get("query")
             if type(q) is not str:
                 raise ValueError("Missing or invalid required argument 'query' (must be string).")
-            top_k = args.get("top_k", 5)
-            if type(top_k) is not int or top_k < 0:
+            top_k = self._opt_int(args, "top_k", 5)
+            if top_k < 0:
                 raise ValueError("Argument 'top_k' must be a non-negative integer.")
-            include_rules = args.get("include_rules", True)
-            if type(include_rules) is not bool:
-                raise ValueError("Argument 'include_rules' must be a boolean.")
+            include_rules = self._opt_bool(args, "include_rules", True)
             res = self.repo.query(
                 q,
-                branch=args.get("branch"),
+                branch=self._opt_nullable_str(args, "branch"),
                 top_k=top_k,
                 include_rules=include_rules,
             )
@@ -370,30 +406,24 @@ class JitMcpServer:
             item_id = args.get("item_id")
             if type(item_id) is not str:
                 raise ValueError("Missing or invalid required argument 'item_id' (must be string).")
-            cascade = args.get("cascade", True)
-            if type(cascade) is not bool:
-                raise ValueError("Argument 'cascade' must be a boolean.")
-            all_branches = args.get("all_branches", False)
-            if type(all_branches) is not bool:
-                raise ValueError("Argument 'all_branches' must be a boolean.")
+            cascade = self._opt_bool(args, "cascade", True)
+            all_branches = self._opt_bool(args, "all_branches", False)
             res = self.repo.forget(
                 item_id,
-                branch=args.get("branch"),
+                branch=self._opt_nullable_str(args, "branch"),
                 cascade=cascade,
-                reason=str(args.get("reason", "user_forget")),
-                receipt_path=args.get("receipt_path"),
-                witness_url=args.get("witness_url"),
+                reason=self._opt_str(args, "reason", "user_forget"),
+                receipt_path=self._opt_nullable_str(args, "receipt_path"),
+                witness_url=self._opt_nullable_str(args, "witness_url"),
                 all_branches=all_branches,
             )
             return res.to_dict()
 
         if name == "jit_branch":
-            bname = args.get("name")
-            if bname is None or (type(bname) is str and not bname.strip()):
+            bname = self._opt_nullable_str(args, "name")
+            if bname is None or not bname.strip():
                 return self.repo.list_branches()
-            if type(bname) is not str:
-                raise ValueError("Argument 'name' must be a string.")
-            return self.repo.branch_create(bname, from_branch=args.get("from_branch"))
+            return self.repo.branch_create(bname, from_branch=self._opt_nullable_str(args, "from_branch"))
 
         if name == "jit_checkout":
             bname = args.get("name")
@@ -402,15 +432,15 @@ class JitMcpServer:
             return self.repo.checkout(bname)
 
         if name == "jit_status":
-            return self.repo.status(branch=args.get("branch")).to_dict()
+            return self.repo.status(branch=self._opt_nullable_str(args, "branch")).to_dict()
 
         if name == "jit_verify":
-            perms = args.get("permutations", 10)
-            if type(perms) is not int or perms < 1:
+            perms = self._opt_int(args, "permutations", 10)
+            if perms < 1:
                 raise ValueError("Argument 'permutations' must be a positive integer.")
             res = self.repo.verify(
-                branch=args.get("branch"),
-                receipt_path=args.get("receipt_path"),
+                branch=self._opt_nullable_str(args, "branch"),
+                receipt_path=self._opt_nullable_str(args, "receipt_path"),
                 permutations=perms,
             )
             return res.to_dict()

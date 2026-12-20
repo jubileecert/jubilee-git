@@ -2,6 +2,17 @@
 
 All notable changes to `jubilee-git` (`jbit`; legacy alias `jit`) are documented in this file.
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+- **CLI `--cascade` Flag Support:** Registered `--cascade` (mutually exclusive with `--no-cascade`, default `True`) on `jbit forget` and `jbit forget-batch` so documented commands like `jbit forget <id> --cascade` succeed cleanly.
+- **`jbit init` Environment Variable Resolution:** Stopped hardcoding `".jit"` when neither `--dir` nor `--repo` is provided, so `jbit init` respects `$JBIT_DIR` / `$JBIT_REPO` / `$JIT_DIR` / `$JIT_REPO` (falling back to `./.jit`).
+- **Receipt Forgery & `repo_id` Pinning:** `verify_deletion_receipt` / `verify_deletion_receipt_file` now unconditionally enforce `receipt["repo_id"] == derive_repo_id(pub32)` even in standalone offline mode; `JitRepo.verify(receipt_path=...)` pins `expected_public_key=self.issuer_public_key_hex`, checks `repo_id` and `branch`, and always verifies archived receipts in `.jit/audit/receipts/`.
+- **Honest Ed25519 Cold-Verification Attestation:** Passing `verify_cold=False` to `forget` / `forget_batch` now honestly signs `hot_eq_cold_verified=False` and `del_sha_zero=False` in both the signed receipt and `ForgetResult` (never attesting unverified `Hot == Cold`).
+- **`Hot == Cold` `embedding_dim` Leak Eliminated:** Once zero dense vectors remain on a branch, `embedding_dim` resets canonically to `DEFAULT_EMBEDDING_DIM` so inserting and forgetting a dense vector of any dimension yields byte-identical `branches/<branch>.json` and `serve_digest` vs. a fresh cold rebuild.
+- **Crash-Safe Atomic Persistence, Locking & `--all-branches` Hardening:** Validated `--witness-url` before mutating repository state; added cross-process advisory locking (`.jit/audit/.lock` via stdlib `msvcrt`/`fcntl`), atomic WAL writes (`temp -> flush -> fsync -> os.replace`), and fail-closed torn trailing WAL line detection; fixed `--all-branches` so sibling branches are never bricked by unrelated descendant IDs and alias plaintext copies are excised cleanly; hoisted provenance DAG adjacency construction in `forget_batch` to `O(N + E)`.
+- **MCP JSON `null` Handling & Version Hygiene:** Fixed `mcp_server.py` optional string/list/int/bool argument validation so explicit JSON `null` no longer coerces into `"None"`, synced `SERVER_VERSION` and witness `User-Agent` to `0.3.2`, and clarified raw `NativeSpliceTree.delete_batch` vs. full `JitRepo.forget_batch()` benchmark scope in `README.md`.
+
 ## [0.3.1] - 2026-12-20
 
 ### Changed
