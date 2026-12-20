@@ -5,7 +5,7 @@ Verifies:
      on roots, dual-tree wire envelopes, single & cascade forgets, and offline verification.
   2. Incremental O(log N) cached `NativeSpliceTree` updates across interleaved `commit`, `forget`,
      `--no-cascade`, and `forget_batch` stay 100% bit-identical to fresh cold rebuilds (`Hot == Cold`).
-  3. `JitRepo.forget_batch` and `jit forget-batch` CLI (both per-item v2 proofs and bulk C99
+  3. `JitRepo.forget_batch` and `jbit forget-batch` CLI (both per-item v2 proofs and bulk C99
      `delete_batch` mode).
   4. Graceful fallback when C99 native backend is unavailable (`backend == "python_fallback"`).
   5. Local sub-second 200,000-leaf C99 GDPR batch deletion + microsecond proof latency check.

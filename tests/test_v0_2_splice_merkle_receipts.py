@@ -10,7 +10,7 @@ Verifies:
   4. Graceful fallback to `v1` receipts when running against `jubilee-ai < 10.2.0` (without
      `jubilee_ai.splice_radix`), plus fail-closed rejection if verifying a `v2` receipt
      without `splice_radix`.
-  5. `jit verify --receipt <path>` CLI (both `--json` and human output, in-repo and standalone
+  5. `jbit verify --receipt <path>` CLI (both `--json` and human output, in-repo and standalone
      offline) reports `splice_merkle_verified: true` and `proof_bytes`.
   6. Compact proof byte budget (`< 1,400 B` per single-item deletion at `N = 200` items) and
      zero `assert` statements across all `jubilee_git` source files (`python -O -B` safe).
@@ -261,7 +261,7 @@ class TestV02SpliceMerkleReceipts(unittest.TestCase):
             self.assertGreater(expected_bytes, 300)
             self.assertLess(expected_bytes, 1400)
 
-            # 1) In-repo `jit verify --receipt <path> --json`
+            # 1) In-repo `jbit verify --receipt <path> --json`
             rc, out, err = _run_jit(["verify", "--receipt", str(rcpt_path), "--json"], cwd=work)
             self.assertEqual(rc, 0, f"in-repo verify --json failed: {err}\n{out}")
             v_json = json.loads(out)
@@ -269,13 +269,13 @@ class TestV02SpliceMerkleReceipts(unittest.TestCase):
             self.assertTrue(v_json["splice_merkle_verified"])
             self.assertEqual(v_json["proof_bytes"], expected_bytes)
 
-            # 2) In-repo human-readable `jit verify --receipt <path>`
+            # 2) In-repo human-readable `jbit verify --receipt <path>`
             rc, out, err = _run_jit(["verify", "--receipt", str(rcpt_path)], cwd=work)
             self.assertEqual(rc, 0, f"in-repo verify failed: {err}\n{out}")
             self.assertIn("splice_merkle_verified: true", out)
             self.assertIn(f"proof_bytes: {expected_bytes}", out)
 
-            # 3) Standalone offline `jit verify --receipt <path> --json` (NO `.jit` directory!)
+            # 3) Standalone offline `jbit verify --receipt <path> --json` (NO `.jit` directory!)
             offline_dir = work / "offline_auditor"
             offline_dir.mkdir()
             rc, out, err = _run_jit(["verify", "--receipt", str(rcpt_path), "--json"], cwd=offline_dir)
@@ -285,7 +285,7 @@ class TestV02SpliceMerkleReceipts(unittest.TestCase):
             self.assertTrue(off_json["splice_merkle_verified"])
             self.assertEqual(off_json["proof_bytes"], expected_bytes)
 
-            # 4) Standalone offline human-readable `jit verify --receipt <path>`
+            # 4) Standalone offline human-readable `jbit verify --receipt <path>`
             rc, out, err = _run_jit(["verify", "--receipt", str(rcpt_path)], cwd=offline_dir)
             self.assertEqual(rc, 0, f"offline verify human failed: {err}\n{out}")
             self.assertIn("splice_merkle_verified: true", out)

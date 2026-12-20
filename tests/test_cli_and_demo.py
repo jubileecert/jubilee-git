@@ -46,14 +46,14 @@ class TestCliAndDemo(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="jit_cli_") as tmp:
             work = Path(tmp)
 
-            # 1. jit init
+            # 1. jbit init
             rc, out, err = _run_jit(["init", "--dir", str(work / ".jit"), "--json"], cwd=work)
             self.assertEqual(rc, 0, f"init failed: {err}\n{out}")
             init_data = json.loads(out)
             self.assertTrue(init_data["ok"])
             self.assertEqual(init_data["branch"], "main")
 
-            # 2. jit commit (standing rule + episodic facts + provenance chain)
+            # 2. jbit commit (standing rule + episodic facts + provenance chain)
             rc, out, err = _run_jit(
                 [
                     "commit",
@@ -104,7 +104,7 @@ class TestCliAndDemo(unittest.TestCase):
             )
             self.assertEqual(rc, 0, f"commit derived failed: {err}\n{out}")
 
-            # 3. jit query
+            # 3. jbit query
             rc, out, err = _run_jit(["query", "failover vault svc-0042-alpha", "--top-k", "3", "--json"], cwd=work)
             self.assertEqual(rc, 0, f"query failed: {err}\n{out}")
             q_data = json.loads(out)
@@ -112,12 +112,12 @@ class TestCliAndDemo(unittest.TestCase):
             self.assertEqual(len(q_data["active_rules"]), 1)
             self.assertEqual(q_data["active_rules"][0]["item_id"], "rule_utc")
 
-            # jit query --no-rules
+            # jbit query --no-rules
             rc, out, err = _run_jit(["query", "svc-0042-alpha", "--no-rules", "--json"], cwd=work)
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out)["active_rules"], [])
 
-            # 4. jit branch & jit checkout
+            # 4. jbit branch & jbit checkout
             rc, out, err = _run_jit(["branch", "sandbox", "--json"], cwd=work)
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out)["branch"], "sandbox")
@@ -135,7 +135,7 @@ class TestCliAndDemo(unittest.TestCase):
             rc, out, err = _run_jit(["checkout", "main", "--json"], cwd=work)
             self.assertEqual(rc, 0, err)
 
-            # 5. jit forget --cascade --receipt
+            # 5. jbit forget --cascade --receipt
             rcpt_path = work / "erasure_receipt.json"
             rc, out, err = _run_jit(
                 [
@@ -167,7 +167,7 @@ class TestCliAndDemo(unittest.TestCase):
             self.assertFalse(z_err["ok"])
             self.assertEqual(z_err["error_code"], "REJECT_TOMBSTONED_CONTENT")
 
-            # 6. jit status
+            # 6. jbit status
             rc, out, err = _run_jit(["status", "--json"], cwd=work)
             self.assertEqual(rc, 0, err)
             st_data = json.loads(out)
@@ -175,13 +175,13 @@ class TestCliAndDemo(unittest.TestCase):
             self.assertEqual(st_data["rule_count"], 1)
             self.assertEqual(st_data["branch_tombstone_count"], 2)
 
-            # 7. jit log
+            # 7. jbit log
             rc, out, err = _run_jit(["log", "-n", "10", "--json"], cwd=work)
             self.assertEqual(rc, 0, err)
             log_data = json.loads(out)
             self.assertGreaterEqual(log_data["count"], 6)
 
-            # 8. jit verify
+            # 8. jbit verify
             rc, out, err = _run_jit(
                 ["verify", "--receipt", str(rcpt_path), "--permutations", "10", "--json"],
                 cwd=work,
@@ -193,7 +193,7 @@ class TestCliAndDemo(unittest.TestCase):
             self.assertTrue(v_data["wal_ok"])
             self.assertTrue(v_data["receipts_ok"])
 
-            # 9. Standalone offline `jit verify --receipt` from empty directory with NO `.jit/`
+            # 9. Standalone offline `jbit verify --receipt` from empty directory with NO `.jit/`
             empty_dir = work / "auditor_machine"
             empty_dir.mkdir()
             rc, out, err = _run_jit(["verify", "--receipt", str(rcpt_path), "--json"], cwd=empty_dir)
@@ -214,15 +214,15 @@ class TestCliAndDemo(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory(prefix="jit_demo_test_") as tmp:
             work = Path(tmp)
-            # Human-readable `jit demo`
+            # Human-readable `jbit demo`
             rc, out, err = _run_jit(["demo"], cwd=work)
-            self.assertEqual(rc, 0, f"jit demo failed: {err}\n{out}")
+            self.assertEqual(rc, 0, f"jbit demo failed: {err}\n{out}")
             self.assertIn("All 5 checks PASSED", out)
             self.assertIn("EXACT ZERO", out)
 
-            # JSON `jit demo --json`
+            # JSON `jbit demo --json`
             rc, out, err = _run_jit(["demo", "--json"], cwd=work)
-            self.assertEqual(rc, 0, f"jit demo --json failed: {err}\n{out}")
+            self.assertEqual(rc, 0, f"jbit demo --json failed: {err}\n{out}")
             data: Dict[str, Any] = json.loads(out)
             self.assertTrue(data["ok"])
             self.assertEqual(data["homoglyph_query"]["top_hit_id"], "fact_12")

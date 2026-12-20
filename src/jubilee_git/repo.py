@@ -704,7 +704,7 @@ class JitRepo:
         paths = JitPaths(jit_dir)
         if not (paths.audit_dir.is_dir() and paths.serve_dir.is_dir() and paths.head_path.is_file()):
             raise JitRepoNotFoundError(
-                f"No initialized jubilee-git repository found at {jit_dir}. Run `jit init` first."
+                f"No initialized jubilee-git repository found at {jit_dir}. Run `jbit init` first."
             )
         return cls(jit_dir)
 
